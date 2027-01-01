@@ -27,6 +27,8 @@ def run_check(report_path):
         if 'Да' not in check_buttons.button(QDialogButtonBox.StandardButton.Yes).text():
             raise RuntimeError('Не загружен русский перевод диалогов.')
         window = application.Window()
+        if window.windowIcon().isNull():
+            raise RuntimeError('Не удалось загрузить иконку приложения.')
         window.show()
         app.processEvents()
         backend = type(keyring.get_keyring()).__module__
@@ -67,7 +69,7 @@ def run_check(report_path):
             if result.failed_keys or build_plan(client, collection, root)['existing'] != 1:
                 raise RuntimeError('Не прошла проверка записи тестового файла и индекса.')
         window.close()
-        report.update(ok=True, keyring_backend=backend, gui='created', local_file_test='passed', locale='ru')
+        report.update(ok=True, keyring_backend=backend, gui='created', local_file_test='passed', locale='ru', icon='loaded')
     except Exception as exc:
         report['error'] = f'{type(exc).__name__}: {exc}'
     Path(report_path).write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding='utf-8')

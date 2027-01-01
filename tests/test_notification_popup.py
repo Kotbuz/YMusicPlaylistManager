@@ -1,7 +1,9 @@
 """Проверка поведения панели уведомлений без сетевого доступа."""
 
 import os
+import tempfile
 import unittest
+from pathlib import Path
 from unittest.mock import patch
 
 os.environ.setdefault('QT_QPA_PLATFORM', 'offscreen')
@@ -21,7 +23,12 @@ class NotificationPopupTests(unittest.TestCase):
         cls.app = QApplication.instance() or QApplication([])
 
     def setUp(self):
-        with patch.object(application, 'load_settings', return_value={}), patch.object(application, 'load_token', return_value=None):
+        self.temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temporary.cleanup)
+        store = application.WorkStore(Path(self.temporary.name) / 'state.json')
+        with patch.object(application, 'load_settings', return_value={}), \
+             patch.object(application, 'load_token', return_value=None), \
+             patch.object(application, 'WorkStore', return_value=store):
             self.window = application.Window()
         self.window.resize(820, 600)
         self.window.move(-80, 20)
@@ -57,6 +64,15 @@ class NotificationPopupTests(unittest.TestCase):
         QTest.mouseClick(self.window.settings_button, Qt.MouseButton.LeftButton)
         self.app.processEvents()
         self.assertFalse(self.window.notifications.isVisible())
+
+    def test_popup_can_be_reopened_repeatedly(self):
+        for _ in range(20):
+            QTest.mouseClick(self.window.notify_button, Qt.MouseButton.LeftButton)
+            self.app.processEvents()
+            self.assertTrue(self.window.notifications.isVisible())
+            QTest.keyClick(self.window.notifications, Qt.Key.Key_Escape)
+            self.app.processEvents()
+            self.assertFalse(self.window.notifications.isVisible())
 
     def test_icon_color_tracks_unread_messages_without_text(self):
         button = self.window.notify_button

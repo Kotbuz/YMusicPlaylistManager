@@ -24,6 +24,7 @@ WizardStyle=modern
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
 UninstallDisplayIcon={app}\YMusicPlaylistManager.exe
+SetupIconFile=..\app\assets\app.ico
 SetupLogging=yes
 
 [Languages]

@@ -4,7 +4,7 @@ import threading
 from pathlib import Path
 
 from PySide6.QtCore import QObject, QThread, QTimer, QSize, Qt, QUrl, Signal
-from PySide6.QtGui import QDesktopServices
+from PySide6.QtGui import QDesktopServices, QIcon
 from PySide6.QtWidgets import (QAbstractItemView, QApplication, QCheckBox, QDialog, QDialogButtonBox, QFileDialog, QGroupBox,
     QHBoxLayout, QLabel, QLineEdit, QListWidget, QListWidgetItem, QMainWindow, QMessageBox,
     QProgressBar, QPushButton, QSpinBox, QSplitter, QTabWidget, QTextEdit, QTreeWidget, QTreeWidgetItem, QVBoxLayout, QWidget)
@@ -99,6 +99,7 @@ class Window(QMainWindow):
         self.work_store = None
         self.resume_prompted = False
         self.setWindowTitle('YMusic Playlist Manager')
+        self.setWindowIcon(QIcon(str(Path(__file__).parent / 'assets' / 'app.ico')))
         self.resize(1200, 800)
         self.setMinimumSize(820, 600)
         box = QVBoxLayout()

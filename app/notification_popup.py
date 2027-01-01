@@ -16,7 +16,6 @@ class NotificationPopup(QDialog):
         self.anchor_button = None
 
     def show_below(self, button):
-        QApplication.instance().installEventFilter(self)
         self.anchor_button = button
         anchor = button.mapToGlobal(QPoint(button.width() // 2, button.height()))
         screen = QGuiApplication.screenAt(anchor) or button.screen()
@@ -28,12 +27,15 @@ class NotificationPopup(QDialog):
         self.arrow_x = max(18, min(width - 18, anchor.x() - left))
         self.move(left, anchor.y())
         self.show()
+        # Не обрабатываем события всего приложения во время создания окна Qt.
+        if self.isVisible():
+            QApplication.instance().installEventFilter(self)
         self.raise_()
         self.activateWindow()
 
     def eventFilter(self, watched, event):
         try:
-            if (self.isVisible() and event.type() == QEvent.Type.MouseButtonPress
+            if (event.type() == QEvent.Type.MouseButtonPress and self.isVisible()
                     and isinstance(watched, QWidget) and watched is not self.anchor_button
                     and watched is not self and not self.isAncestorOf(watched)):
                 self.hide()
@@ -49,14 +51,17 @@ class NotificationPopup(QDialog):
 
     def paintEvent(self, event):
         painter = QPainter(self)
-        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-        body = QPainterPath()
-        body.addRoundedRect(QRectF(0.5, 10.5, self.width() - 1, self.height() - 11), 10, 10)
-        arrow = QPainterPath()
-        arrow.addPolygon(QPolygonF([QPointF(self.arrow_x - 10, 11),
-                                    QPointF(self.arrow_x, 1),
-                                    QPointF(self.arrow_x + 10, 11)]))
-        arrow.closeSubpath()
-        painter.setPen(QPen(QColor('#46513e'), 1))
-        painter.setBrush(QColor('#191d19'))
-        painter.drawPath(body.united(arrow))
+        try:
+            painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+            body = QPainterPath()
+            body.addRoundedRect(QRectF(0.5, 10.5, self.width() - 1, self.height() - 11), 10, 10)
+            arrow = QPainterPath()
+            arrow.addPolygon(QPolygonF([QPointF(self.arrow_x - 10, 11),
+                                        QPointF(self.arrow_x, 1),
+                                        QPointF(self.arrow_x + 10, 11)]))
+            arrow.closeSubpath()
+            painter.setPen(QPen(QColor('#46513e'), 1))
+            painter.setBrush(QColor('#191d19'))
+            painter.drawPath(body.united(arrow))
+        finally:
+            painter.end()
