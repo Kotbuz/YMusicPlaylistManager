@@ -1,0 +1,5 @@
+PySide6>=6.8,<7
+yandex-music>=2.2,<3
+mutagen>=1.47,<2
+keyring>=25,<26
+requests>=2.31,<3

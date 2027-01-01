@@ -1,0 +1,147 @@
+name: Проверка и сборка Windows
+
+on:
+  workflow_dispatch:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    runs-on: windows-2025
+    timeout-minutes: 30
+    env:
+      QT_QPA_PLATFORM: offscreen
+      PYTHONUTF8: '1'
+    steps:
+      - name: Проверить версию тега
+        id: version
+        shell: pwsh
+        run: |
+          $version = '0.0.0'
+          if ($env:GITHUB_REF_TYPE -eq 'tag') {
+            if ($env:GITHUB_REF_NAME -cnotmatch '^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$') {
+              throw 'Тег выпуска должен иметь вид v1.2.3 без ведущих нулей.'
+            }
+            $version = $env:GITHUB_REF_NAME.Substring(1)
+            foreach ($part in $version.Split('.')) {
+              if ([long]$part -gt 65535) { throw 'Части версии не должны превышать 65535.' }
+            }
+          }
+          "version=$version" >> $env:GITHUB_OUTPUT
+      - name: Получить исходный код
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Установить Python
+        uses: actions/setup-python@v7
+        with:
+          python-version: '3.14'
+          cache: pip
+          cache-dependency-path: requirements-ci.txt
+      - name: Установить зависимости
+        run: python -m pip install -r requirements-ci.txt
+      - name: Проверить приложение
+        run: python -m pytest -q
+      - name: Собрать приложение
+        run: python -m PyInstaller --noconfirm YMusicPlaylistManager.spec
+      - name: Проверить собранный EXE
+        shell: pwsh
+        run: |
+          $report = Join-Path $PWD 'build\self-test.json'
+          $exe = Join-Path $PWD 'dist\YMusicPlaylistManager\YMusicPlaylistManager.exe'
+          $process = Start-Process -FilePath $exe -ArgumentList @('--self-test', "`"$report`"") -WindowStyle Hidden -Wait -PassThru
+          if ($process.ExitCode -ne 0 -or -not (Test-Path -LiteralPath $report)) { throw 'Самопроверка EXE завершилась ошибкой.' }
+          $result = Get-Content -LiteralPath $report -Raw -Encoding UTF8 | ConvertFrom-Json
+          if (-not $result.ok -or -not $result.frozen) { throw 'Самопроверка не подтвердила работоспособность сборки.' }
+          Get-Content -LiteralPath $report -Encoding UTF8
+      - name: Подготовить архив
+        shell: pwsh
+        run: |
+          Copy-Item -LiteralPath README.md -Destination dist\YMusicPlaylistManager\README.md
+          Copy-Item -LiteralPath LICENSE -Destination dist\YMusicPlaylistManager\LICENSE
+          Copy-Item -LiteralPath THIRD_PARTY_NOTICES.md -Destination dist\YMusicPlaylistManager\THIRD_PARTY_NOTICES.md
+          Copy-Item -LiteralPath Лицензии-зависимостей.md -Destination dist\YMusicPlaylistManager\Лицензии-зависимостей.md
+          Copy-Item -LiteralPath Полнота-коллекций-и-выпуск.md -Destination dist\YMusicPlaylistManager\Полнота-коллекций-и-выпуск.md
+          python -m tools.license_inventory dist\YMusicPlaylistManager\licenses
+          if ($LASTEXITCODE -ne 0) { throw 'Не удалось подготовить сведения о лицензиях.' }
+          Compress-Archive -Path dist\YMusicPlaylistManager -DestinationPath dist\YMusicPlaylistManager-Windows.zip
+      - name: Собрать установщик
+        shell: pwsh
+        env:
+          APP_VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          $compiler = Join-Path ${env:ProgramFiles(x86)} 'Inno Setup 6\ISCC.exe'
+          if (-not (Test-Path -LiteralPath $compiler)) { throw 'На образе runner не найден Inno Setup.' }
+          & $compiler "/DAppVersion=$env:APP_VERSION" installer\YMusicPlaylistManager.iss
+          if ($LASTEXITCODE -ne 0) { throw 'Не удалось собрать установщик.' }
+      - name: Проверить установку и удаление
+        shell: pwsh
+        env:
+          APP_VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          $installer = Join-Path $PWD "dist\installer\YMusicPlaylistManager-Setup-$env:APP_VERSION.exe"
+          $installDir = Join-Path $env:RUNNER_TEMP 'ympm-install-test'
+          $p = Start-Process -FilePath $installer -ArgumentList @('/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', "/DIR=`"$installDir`"") -WindowStyle Hidden -Wait -PassThru
+          if ($p.ExitCode -ne 0) { throw 'Тестовая установка завершилась ошибкой.' }
+          $installedExe = Join-Path $installDir 'YMusicPlaylistManager.exe'
+          $report = Join-Path $env:RUNNER_TEMP 'ympm-installed-self-test.json'
+          if (-not (Test-Path -LiteralPath $installedExe)) { throw 'После установки исполняемый файл не найден.' }
+          $p = Start-Process -FilePath $installedExe -ArgumentList @('--self-test', "`"$report`"") -WindowStyle Hidden -Wait -PassThru
+          if ($p.ExitCode -ne 0 -or -not (Test-Path -LiteralPath $report)) { throw 'Установленная программа не прошла самопроверку.' }
+          $result = Get-Content -LiteralPath $report -Raw -Encoding UTF8 | ConvertFrom-Json
+          if (-not $result.ok -or -not $result.frozen) { throw 'Самопроверка установленной программы не подтверждена.' }
+          $uninstaller = Join-Path $installDir 'unins000.exe'
+          $p = Start-Process -FilePath $uninstaller -ArgumentList @('/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART') -WindowStyle Hidden -Wait -PassThru
+          if ($p.ExitCode -ne 0 -or (Test-Path -LiteralPath $installedExe)) { throw 'Тестовое удаление приложения завершилось ошибкой.' }
+      - name: Подготовить контрольную сумму установщика
+        shell: pwsh
+        env:
+          APP_VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          $file = Get-Item -LiteralPath "dist\installer\YMusicPlaylistManager-Setup-$env:APP_VERSION.exe"
+          $hash = (Get-FileHash -LiteralPath $file.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+          [IO.File]::WriteAllText((Join-Path $file.DirectoryName 'SHA256SUMS.txt'), "$hash  $($file.Name)`n", [Text.UTF8Encoding]::new($false))
+      - name: Сохранить установщик
+        uses: actions/upload-artifact@v7
+        with:
+          name: YMusicPlaylistManager-Setup
+          path: |
+            dist/installer/*.exe
+            dist/installer/SHA256SUMS.txt
+          if-no-files-found: error
+          retention-days: 14
+      - name: Сохранить результат сборки
+        uses: actions/upload-artifact@v7
+        with:
+          name: YMusicPlaylistManager-Windows
+          path: |
+            dist/YMusicPlaylistManager-Windows.zip
+            build/self-test.json
+          if-no-files-found: error
+          retention-days: 14
+
+  release:
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    needs: windows
+    runs-on: windows-2025
+    permissions:
+      contents: write
+    steps:
+      - name: Получить проверенный установщик
+        uses: actions/download-artifact@v8
+        with:
+          name: YMusicPlaylistManager-Setup
+          path: release-assets
+      - name: Опубликовать выпуск
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          $assets = @(Get-ChildItem -LiteralPath release-assets -File -Filter '*.exe')
+          if ($assets.Count -ne 1 -or -not (Test-Path -LiteralPath release-assets\SHA256SUMS.txt)) { throw 'Не найден проверенный установщик или контрольная сумма.' }
+          gh release create $env:GITHUB_REF_NAME $assets[0].FullName release-assets\SHA256SUMS.txt --verify-tag --title $env:GITHUB_REF_NAME --generate-notes
+          if ($LASTEXITCODE -ne 0) { throw 'Не удалось опубликовать релиз.' }
