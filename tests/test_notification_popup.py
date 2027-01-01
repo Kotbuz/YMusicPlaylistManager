@@ -41,7 +41,7 @@ class NotificationPopupTests(unittest.TestCase):
         self.app.processEvents()
 
     def test_popup_anchor_history_and_escape(self):
-        self.window.log.append('Тестовое уведомление')
+        self.window.add_event('Тестовое уведомление')
         QTest.mouseClick(self.window.notify_button, Qt.MouseButton.LeftButton)
         self.app.processEvents()
         popup = self.window.notifications
@@ -51,7 +51,7 @@ class NotificationPopupTests(unittest.TestCase):
         QTest.keyClick(popup, Qt.Key.Key_Escape)
         self.app.processEvents()
         self.assertFalse(popup.isVisible())
-        self.assertIn('Тестовое уведомление', self.window.log.toPlainText())
+        self.assertIn('Тестовое уведомление', self.window.events.topLevelItem(0).text(0))
 
     def test_close_by_button_and_click_outside(self):
         QTest.mouseClick(self.window.notify_button, Qt.MouseButton.LeftButton)
@@ -79,13 +79,13 @@ class NotificationPopupTests(unittest.TestCase):
         self.assertEqual(button.text(), '')
         self.assertEqual(button.accessibleName(), 'Уведомления')
         self.assertEqual(button.icon().cacheKey(), self.window.notify_icon_idle.cacheKey())
-        self.window.log.append('Новое уведомление')
+        self.window.add_event('Новое уведомление')
         self.assertEqual(button.icon().cacheKey(), self.window.notify_icon_unread.cacheKey())
         QTest.mouseClick(button, Qt.MouseButton.LeftButton)
         self.app.processEvents()
         self.assertEqual(button.icon().cacheKey(), self.window.notify_icon_idle.cacheKey())
-        self.window.log.append('Сообщение во время просмотра')
+        self.window.add_event('Сообщение во время просмотра')
         self.assertEqual(button.icon().cacheKey(), self.window.notify_icon_idle.cacheKey())
         self.window.notifications.hide()
-        self.window.log.append('Ещё одно сообщение')
+        self.window.add_event('Ещё одно сообщение')
         self.assertEqual(button.icon().cacheKey(), self.window.notify_icon_unread.cacheKey())

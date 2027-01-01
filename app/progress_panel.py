@@ -14,6 +14,7 @@ _FINAL = {'done', 'error', 'cancelled'}
 
 
 class ProgressPanel(QDialog):
+    speed_changed = Signal(str)
     cancel_requested = Signal()
 
     def __init__(self, parent):
@@ -63,6 +64,7 @@ class ProgressPanel(QDialog):
         self.samples = deque([(time.monotonic(), 0)])
         self.summary.setText(f'Обработано: 0 из {total}')
         self.speed.setText('Скорость: 0 КБ/с')
+        self.speed_changed.emit('0 КБ/с')
         self.cancel_button.setEnabled(True)
 
     def set_overall(self, current, total):
@@ -71,6 +73,7 @@ class ProgressPanel(QDialog):
     def finish(self):
         self.cancel_button.setEnabled(False)
         self.speed.setText('Скорость: 0 КБ/с')
+        self.speed_changed.emit('0 КБ/с')
         for key, phase in list(self.phases.items()):
             if phase not in _FINAL:
                 self.update_track({'id': key, 'phase': 'cancelled'})
@@ -154,3 +157,4 @@ class ProgressPanel(QDialog):
         else:
             text = f'{rate / 1024:.0f} КБ/с'
         self.speed.setText('Скорость: ' + text)
+        self.speed_changed.emit(text)

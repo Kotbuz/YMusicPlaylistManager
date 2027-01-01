@@ -231,8 +231,8 @@ class ResumeTests(unittest.TestCase):
                 window = application.Window()
             window.client = client
             window.playlists = [album]
-            window.list.addItem('Test')
-            window.list.item(0).setSelected(True)
+            window.list.addTopLevelItem(application.QTreeWidgetItem(['Test']))
+            window.list.topLevelItem(0).setSelected(True)
             window.path.setText(root)
             with patch.object(window, 'show_verification') as show:
                 window.verify_selected()

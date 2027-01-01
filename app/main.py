@@ -4,10 +4,10 @@ import threading
 from pathlib import Path
 
 from PySide6.QtCore import QObject, QThread, QTimer, QSize, Qt, QUrl, Signal
-from PySide6.QtGui import QDesktopServices, QIcon
+from PySide6.QtGui import QColor, QDesktopServices, QIcon
 from PySide6.QtWidgets import (QAbstractItemView, QApplication, QCheckBox, QDialog, QDialogButtonBox, QFileDialog, QGroupBox,
     QHBoxLayout, QLabel, QLineEdit, QListWidget, QListWidgetItem, QMainWindow, QMessageBox,
-    QProgressBar, QPushButton, QSpinBox, QSplitter, QTabWidget, QTextEdit, QTreeWidget, QTreeWidgetItem, QVBoxLayout, QWidget)
+    QProgressBar, QPushButton, QScrollArea, QSizePolicy, QSpinBox, QHeaderView, QStackedWidget, QTabWidget, QTextEdit, QTreeWidget, QTreeWidgetItem, QVBoxLayout, QWidget)
 
 from app.auth import AuthError, VERIFY_URL, authenticate
 from app.collections import Collection
@@ -16,7 +16,6 @@ from app.diagnostics import describe_saved, diagnose
 from app.folder_status import inspect_destination
 from app.notification_popup import NotificationPopup
 from app.notification_icon import notification_icon
-from app.playlist_delegate import PlaylistDelegate, SAVED_ROLE
 from app.progress_panel import ProgressPanel
 from app.library import load_library
 from app.localization import install_russian
@@ -91,7 +90,6 @@ class Window(QMainWindow):
         super().__init__()
         self.client = None
         self.playlists = []
-        self.playlist_labels = []
         self.thread = None
         self.auth_thread = None
         self.cancel_event = None
@@ -109,10 +107,7 @@ class Window(QMainWindow):
         brand = QVBoxLayout()
         title = QLabel('ВАША МУЗЫКА')
         title.setObjectName('brand')
-        caption = QLabel('Коллекция  /  Синхронизация')
-        caption.setObjectName('muted')
         brand.addWidget(title)
-        brand.addWidget(caption)
         header.addLayout(brand)
         header.addStretch()
         self.connect_button = QPushButton('Обновить коллекцию')
@@ -120,7 +115,6 @@ class Window(QMainWindow):
         header.addWidget(self.connect_button)
         self.settings_button = QPushButton('Настройки')
         self.settings_button.clicked.connect(self.show_settings)
-        header.addWidget(self.settings_button)
         self.notify_button = QPushButton()
         self.notify_button.setObjectName('notificationButton')
         self.notify_button.setFixedSize(44, 44)
@@ -134,10 +128,29 @@ class Window(QMainWindow):
         header.addWidget(self.notify_button)
         box.addLayout(header)
 
-        self.settings_dialog = QDialog(self)
-        self.settings_dialog.setWindowTitle('Настройки')
-        self.settings_dialog.resize(700, 330)
-        settings_layout = QVBoxLayout(self.settings_dialog)
+        body = QHBoxLayout()
+        box.addLayout(body, 1)
+        menu = QVBoxLayout()
+        body.addLayout(menu)
+        self.pages = QStackedWidget()
+        body.addWidget(self.pages, 1)
+        self.nav_buttons = []
+        for name in ('Медиатека', 'Обзор коллекции', 'Только в папке', 'Настройки'):
+            button = self.settings_button if name == 'Настройки' else QPushButton(name)
+            if button is self.settings_button:
+                menu.addStretch()
+            else:
+                index = len(self.nav_buttons)
+                button.clicked.connect(lambda checked=False, i=index: self.open_page(i))
+            button.setCheckable(True)
+            button.setObjectName('navigation')
+            self.nav_buttons.append(button)
+            menu.addWidget(button)
+        self.settings_page = QWidget()
+        settings_layout = QVBoxLayout(self.settings_page)
+        settings_title = QLabel('Настройки')
+        settings_title.setObjectName('heading')
+        settings_layout.addWidget(settings_title)
         account = QGroupBox('АККАУНТ')
         account_box = QVBoxLayout(account)
         account_row = QHBoxLayout()
@@ -147,28 +160,31 @@ class Window(QMainWindow):
         account_row.addWidget(self.token, 1)
         self.auth_button = QPushButton('Войти через Яндекс ID')
         self.auth_button.clicked.connect(self.begin_authorization)
+        self.account_status = QLabel('Вход не выполнен')
+        account_box.addWidget(self.account_status)
         self.settings_connect_button = QPushButton('Загрузить коллекцию')
         self.settings_connect_button.clicked.connect(self.connect_account)
+        manual = QPushButton('Ввести токен вручную')
+        manual.setCheckable(True)
+        manual.toggled.connect(self.token.setVisible)
+        self.token.hide()
+        account_box.addWidget(manual)
         account_box.addLayout(account_row)
         account_actions = QHBoxLayout()
         account_actions.addWidget(self.auth_button, 1)
         account_actions.addWidget(self.settings_connect_button, 1)
         account_box.addLayout(account_actions)
         account_options = QHBoxLayout()
-        self.remember = QCheckBox('Запомнить токен в защищённом хранилище Windows')
+        self.remember = QCheckBox('Запомнить токен в хранилище Windows')
         account_options.addWidget(self.remember)
-        account_options.addStretch()
+        account_box.addLayout(account_options)
         forget = QPushButton('Удалить сохранённый токен')
         forget.clicked.connect(self.forget_token)
         forget.setObjectName('subtle')
-        account_options.addWidget(forget)
-        account_box.addLayout(account_options)
+        account_box.addWidget(forget, 0, Qt.AlignmentFlag.AlignLeft)
         settings_layout.addWidget(account)
 
         path_row = QHBoxLayout()
-        path_label = QLabel('ПАПКА НАЗНАЧЕНИЯ')
-        path_label.setObjectName('eyebrow')
-        path_row.addWidget(path_label)
         self.path = QLineEdit()
         self.path.setPlaceholderText('Выберите папку или флешку')
         self.path.editingFinished.connect(self.refresh_folder_status)
@@ -176,7 +192,10 @@ class Window(QMainWindow):
         choose = QPushButton('Обзор…')
         choose.clicked.connect(self.choose_folder)
         path_row.addWidget(choose)
-        settings_layout.addLayout(path_row)
+        destination = QGroupBox('Папка для музыки')
+        destination_box = QVBoxLayout(destination)
+        destination_box.addLayout(path_row)
+        settings_layout.addWidget(destination)
         parallel_row = QHBoxLayout()
         parallel_row.addWidget(QLabel('Одновременно загружать треков:'))
         self.parallelism = QSpinBox()
@@ -202,46 +221,44 @@ class Window(QMainWindow):
         parallel_row.addWidget(self.parallelism)
         parallel_row.addWidget(increase)
         parallel_row.addStretch()
-        settings_layout.addLayout(parallel_row)
+        downloads = QGroupBox('Загрузка')
+        download_options = QVBoxLayout(downloads)
+        download_options.addLayout(parallel_row)
+        limit_hint = QLabel('При частых ограничениях сервиса уменьшите число одновременных загрузок.')
+        limit_hint.setWordWrap(True)
+        download_options.addWidget(limit_hint)
+        settings_layout.addWidget(downloads)
         settings_layout.addStretch()
-        close_settings = QPushButton('Готово')
-        close_settings.clicked.connect(self.settings_dialog.close)
-        close_row = QHBoxLayout()
-        close_row.addStretch()
-        close_row.addWidget(close_settings)
-        settings_layout.addLayout(close_row)
         self.destination_summary = QLabel('Папка назначения не выбрана')
+        self.destination_summary.setWordWrap(True)
         self.destination_summary.setObjectName('muted')
         self.path.textChanged.connect(self.update_destination_summary)
-        box.addWidget(self.destination_summary)
+        destination_box.addWidget(self.destination_summary)
 
-        splitter = QSplitter(Qt.Orientation.Horizontal)
         left = QWidget()
         left_box = QVBoxLayout(left)
-        left_box.setContentsMargins(0, 0, 8, 0)
-        heading = QLabel('Плейлисты')
+        heading = QLabel('Медиатека')
         heading.setObjectName('heading')
         left_box.addWidget(heading)
-        hint = QLabel('Выберите один или несколько плейлистов')
-        hint.setObjectName('muted')
-        left_box.addWidget(hint)
-        self.list = QListWidget()
-        self.list.setItemDelegate(PlaylistDelegate(self.list))
+        self.search = QLineEdit()
+        self.search.setPlaceholderText('Поиск по названию')
+        self.search.setClearButtonEnabled(True)
+        self.search.textChanged.connect(self.filter_playlists)
+        left_box.addWidget(self.search)
+        self.list = QTreeWidget()
+        self.list.setRootIsDecorated(False)
+        self.list.setHeaderLabels(['Название', 'На носителе'])
+        self.list.header().setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
+        self.list.header().setStretchLastSection(False)
+        self.list.header().setSectionResizeMode(1, QHeaderView.ResizeMode.ResizeToContents)
         self.list.setSelectionMode(QAbstractItemView.SelectionMode.MultiSelection)
         left_box.addWidget(self.list)
-        splitter.addWidget(left)
+        self.pages.addWidget(left)
 
-        right = QWidget()
-        right_box = QVBoxLayout(right)
-        right_box.setContentsMargins(8, 0, 0, 0)
-        right_heading = QLabel('Обзор коллекции')
-        right_heading.setObjectName('heading')
-        right_box.addWidget(right_heading)
-        self.tabs = QTabWidget()
         self.library = QTreeWidget()
-        self.library.setHeaderHidden(True)
+        self.library.setHeaderLabel('Обзор коллекции')
         self.library.itemDoubleClicked.connect(self.select_library_item)
-        self.tabs.addTab(self.library, 'Коллекция')
+        self.pages.addWidget(self.library)
         local_page = QWidget()
         local_box = QVBoxLayout(local_page)
         local_hint = QLabel('Папки с индексом приложения, не сопоставленные с загруженными плейлистами. Это не означает, что они удалены из Яндекс Музыки.')
@@ -250,44 +267,48 @@ class Window(QMainWindow):
         local_box.addWidget(local_hint)
         self.local_list = QListWidget()
         local_box.addWidget(self.local_list)
-        self.tabs.addTab(local_page, 'Только в папке')
-        right_box.addWidget(self.tabs)
-        splitter.addWidget(right)
-        splitter.setStretchFactor(0, 3)
-        splitter.setStretchFactor(1, 2)
-        box.addWidget(splitter, 1)
+        self.pages.addWidget(local_page)
+        settings_scroll = QScrollArea()
+        settings_scroll.setFrameShape(QScrollArea.Shape.NoFrame)
+        settings_scroll.setWidgetResizable(True)
+        settings_scroll.setWidget(self.settings_page)
+        self.pages.addWidget(settings_scroll)
+        self.open_page(0)
 
         actions = QHBoxLayout()
-        self.save_button = QPushButton('Сохранить выбранные плейлисты')
+        self.save_button = QPushButton('Сохранить выбранные')
         self.save_button.setObjectName('primary')
         self.save_button.clicked.connect(self.save)
         actions.addWidget(self.save_button, 1)
-        self.shuffle_button = QPushButton('Перемешать имена выбранных плейлистов')
+        self.shuffle_button = QPushButton('Перемешать имена')
         self.shuffle_button.clicked.connect(self.shuffle)
         actions.addWidget(self.shuffle_button, 1)
         self.verify_button = QPushButton('Проверить синхронизацию')
         self.verify_button.clicked.connect(self.verify_selected)
         actions.addWidget(self.verify_button, 1)
-        box.addLayout(actions)
+        left_box.addLayout(actions)
         jobs = QHBoxLayout()
         self.retry_button = QPushButton('Повторить ошибки')
         self.retry_button.setEnabled(False)
+        self.retry_button.clicked.connect(lambda: self.notifications.hide())
         self.retry_button.clicked.connect(self.retry_failed)
-        jobs.addWidget(self.retry_button, 1)
+
         self.resume_button = QPushButton('Продолжить загрузку')
         self.resume_button.setEnabled(False)
+        self.resume_button.clicked.connect(lambda: self.notifications.hide())
         self.resume_button.clicked.connect(self.resume_job)
-        jobs.addWidget(self.resume_button, 1)
-        self.progress_button = QPushButton('Ход загрузки')
+
+        self.progress_button = QPushButton('Подробнее')
         self.progress_button.clicked.connect(self.show_progress_panel)
         jobs.addWidget(self.progress_button, 1)
-        self.cancel_button = QPushButton('Отменить загрузку')
+        self.cancel_button = QPushButton('Остановить')
         self.cancel_button.setEnabled(False)
         self.cancel_button.clicked.connect(self.cancel_download)
         jobs.addWidget(self.cancel_button, 1)
-        box.addLayout(jobs)
+
         self.status = QLabel('Готово к работе')
         self.status.setObjectName('status')
+        self.status.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         box.addWidget(self.status)
         self.progress_label = QLabel('')
         self.progress_label.setObjectName('muted')
@@ -296,44 +317,62 @@ class Window(QMainWindow):
         self.progress_bar.setFormat('%p%')
         self.progress_label.hide()
         self.progress_bar.hide()
-        box.addWidget(self.progress_label)
-        box.addWidget(self.progress_bar)
+        self.speed = QLabel('0 КБ/с')
+        self.progress_bar.setMaximumWidth(110)
+        jobs.insertWidget(0, self.progress_label, 1)
+        jobs.insertWidget(1, self.progress_bar)
+        jobs.insertWidget(2, self.speed)
+        box.addLayout(jobs)
         self.progress_panel = ProgressPanel(self)
+        self.progress_panel.speed_changed.connect(self.speed.setText)
         self.progress_panel.cancel_requested.connect(self.cancel_download)
 
         self.notifications = NotificationPopup(self)
         notifications_layout = QVBoxLayout(self.notifications)
         notifications_layout.setContentsMargins(14, 23, 14, 14)
-        notifications_layout.addWidget(QLabel('История операций за текущий запуск'))
-        self.log = QTextEdit()
-        self.log.setReadOnly(True)
-        notifications_layout.addWidget(self.log)
-        self.errors_button = QPushButton('Сохранённые ошибки')
-        self.errors_button.clicked.connect(self.show_saved_errors)
-        notifications_layout.addWidget(self.errors_button)
+        self.notification_tabs = QTabWidget()
+        notifications_layout.addWidget(self.notification_tabs)
+        events = QWidget()
+        events_box = QVBoxLayout(events)
+        self.events = QTreeWidget()
+        self.events.setHeaderHidden(True)
+        self.events.setWordWrap(True)
+        events_box.addWidget(self.events)
+        self.event_group = None
         self.forget_job_button = QPushButton('Забыть прерванную загрузку')
         self.forget_job_button.clicked.connect(self.forget_job)
-        notifications_layout.addWidget(self.forget_job_button)
+        events_box.addWidget(self.resume_button)
+        events_box.addWidget(self.forget_job_button)
+        self.notification_tabs.addTab(events, 'События')
+        errors = QWidget()
+        errors_box = QVBoxLayout(errors)
+        self.error_details = QTextEdit()
+        self.error_details.setReadOnly(True)
+        errors_box.addWidget(self.error_details)
+        errors_box.addWidget(self.retry_button)
+        self.errors_button = QPushButton('Очистить сохранённые ошибки')
+        self.errors_button.clicked.connect(self.clear_saved_errors)
+        errors_box.addWidget(self.errors_button)
+        self.notification_tabs.addTab(errors, 'Ошибки')
         self.notification_count = 0
-        self.log.textChanged.connect(self.update_notification_count)
         widget = QWidget()
         widget.setLayout(box)
         self.setCentralWidget(widget)
         try:
             self.work_store = WorkStore()
         except Exception as exc:
-            self.log.append(f'Не удалось прочитать состояние загрузок: {type(exc).__name__}. Сохранение заданий недоступно.')
+            self.add_event(f'Не удалось прочитать состояние загрузок: {type(exc).__name__}. Сохранение заданий недоступно.')
         try:
             self.path.setText(load_settings().get('directory', ''))
         except Exception as exc:
-            self.log.append(f'Не удалось прочитать настройки: {exc}')
+            self.add_event(f'Не удалось прочитать настройки: {exc}')
         try:
             token = load_token()
             if token:
                 self.token.setText(token)
                 self.remember.setChecked(True)
         except Exception as exc:
-            self.log.append(f'Не удалось прочитать сохранённый токен: {type(exc).__name__}')
+            self.add_event(f'Не удалось прочитать сохранённый токен: {type(exc).__name__}')
         self.refresh_folder_status()
         self.refresh_work_state()
         if self.token.text().strip():
@@ -361,20 +400,33 @@ class Window(QMainWindow):
         self._has_result = False
         self.worker.moveToThread(self.thread)
         self.thread.started.connect(self.worker.run)
-        self.worker.progress.connect(self.log.append)
+        if callback == self.completed_save:
+            self.event_group = QTreeWidgetItem(['Обработка выбранных коллекций'])
+            self.events.insertTopLevelItem(0, self.event_group)
+            self.worker.progress.connect(self.append_operation_detail)
+        else:
+            self.worker.progress.connect(self.add_event)
         self.worker.progress_count.connect(self.update_progress)
         self.worker.transfer.connect(self.progress_panel.update_track)
         def capture(result):
             self._result = result
             self._has_result = True
         self.worker.done.connect(capture)
-        self.worker.error.connect(lambda message: self.log.append('Ошибка: ' + message))
+        self.worker.error.connect(self.worker_failed)
         self.worker.done.connect(self.thread.quit)
         self.worker.error.connect(self.thread.quit)
         self.thread.finished.connect(self.worker.deleteLater)
         self.thread.finished.connect(self.finished)
         self.thread.finished.connect(lambda: callback(self._result) if self._has_result else None)
         self.thread.start()
+
+    def worker_failed(self, message):
+        if self.event_group is not None:
+            self.event_group.setText(0, 'Ошибка: ' + message)
+            self.event_group = None
+            self.mark_notification(message)
+        else:
+            self.add_event('Ошибка: ' + message)
 
     def finished(self):
         self.thread.deleteLater()
@@ -386,7 +438,7 @@ class Window(QMainWindow):
         self.shuffle_button.setEnabled(True)
         self.verify_button.setEnabled(True)
         self.cancel_button.setEnabled(False)
-        self.cancel_button.setText('Отменить загрузку')
+        self.cancel_button.setText('Остановить')
         self.progress_panel.finish()
         self.refresh_work_state()
         self.refresh_folder_status()
@@ -399,19 +451,32 @@ class Window(QMainWindow):
             self.status.setText('Отмена запрошена. Ожидание завершения текущей операции…')
 
     def show_settings(self):
-        self.settings_dialog.show()
-        self.settings_dialog.raise_()
-        self.settings_dialog.activateWindow()
+        self.open_page(3)
+
+    def open_page(self, index):
+        self.pages.setCurrentIndex(index)
+        for i, button in enumerate(self.nav_buttons):
+            button.setChecked(i == index)
+
+    def filter_playlists(self):
+        query = self.search.text().strip().casefold()
+        for row in range(self.list.topLevelItemCount()):
+            item = self.list.topLevelItem(row)
+            item.setHidden(query not in item.text(0).casefold())
 
     def update_destination_summary(self, text):
-        self.destination_summary.setText(f'Папка назначения: {text}' if text.strip() else 'Папка назначения не выбрана')
+        if text.strip():
+            available = Path(text).is_dir()
+            self.destination_summary.setText(f'{text} · ' + ('Папка доступна' if available else 'Папка недоступна'))
+        else:
+            self.destination_summary.setText('Папка назначения не выбрана')
         self.destination_summary.setToolTip(text)
 
     def update_parallelism(self, value):
         try:
             save_parallelism(value)
         except Exception as exc:
-            self.log.append(f'Не удалось сохранить число потоков: {type(exc).__name__}')
+            self.add_event(f'Не удалось сохранить число потоков: {type(exc).__name__}')
 
     def refresh_work_state(self):
         self.retry_batches = []
@@ -424,8 +489,13 @@ class Window(QMainWindow):
         try:
             state = self.work_store.snapshot()
             count = sum(len(batch['tracks']) for batch in state['errors'])
-            self.errors_button.setText(f'Сохранённые ошибки: {count}')
-            self.errors_button.setEnabled(True)
+            self.notification_tabs.setTabText(1, f'Ошибки ({count})' if count else 'Ошибки')
+            lines = []
+            for batch in state['errors']:
+                lines.append(f'{batch["collection"].get("title", "Коллекция")} · {batch["root"]}')
+                lines.extend(f'Трек {key}: {describe_saved(reason)}' for key, reason in batch['tracks'].items())
+            self.error_details.setPlainText('\n'.join(lines) if lines else 'Сохранённых ошибок нет.')
+            self.errors_button.setEnabled(bool(count))
             self.forget_job_button.setEnabled(state['active'] is not None)
             self.resume_button.setEnabled(state['active'] is not None and self.client is not None)
             if self.client is not None:
@@ -440,45 +510,18 @@ class Window(QMainWindow):
         except Exception as exc:
             self.retry_button.setEnabled(False)
             self.resume_button.setEnabled(False)
-            self.log.append(f'Не удалось прочитать состояние загрузок: {type(exc).__name__}.')
+            self.add_event(f'Не удалось прочитать состояние загрузок: {type(exc).__name__}.')
 
-    def show_saved_errors(self):
+    def clear_saved_errors(self):
         if self.work_store is None:
             return
-        try:
-            batches = self.work_store.snapshot()['errors']
-        except Exception as exc:
-            QMessageBox.warning(self, 'Сохранённые ошибки', f'Не удалось прочитать ошибки: {type(exc).__name__}')
-            return
-        dialog = QDialog(self)
-        dialog.setWindowTitle('Сохранённые ошибки загрузки')
-        dialog.resize(700, 450)
-        layout = QVBoxLayout(dialog)
-        details = QTextEdit()
-        details.setReadOnly(True)
-        lines = []
-        for batch in batches:
-            lines.append(f'{batch["collection"].get("title", "Коллекция")} · {batch["root"]}')
-            lines.extend(f'  Трек {key}: {describe_saved(reason)}' for key, reason in batch['tracks'].items())
-        details.setPlainText('\n'.join(lines) if lines else 'Сохранённых ошибок нет.')
-        layout.addWidget(details)
-        clear = QPushButton('Очистить все сохранённые ошибки')
-        clear.setEnabled(bool(batches))
-        layout.addWidget(clear)
-
-        def clear_errors():
-            answer = QMessageBox.question(dialog, 'Очистить ошибки', 'Удалить весь сохранённый список ошибок?')
-            if answer != QMessageBox.StandardButton.Yes:
-                return
+        answer = QMessageBox.question(self, 'Очистить ошибки', 'Удалить весь сохранённый список ошибок?')
+        if answer == QMessageBox.StandardButton.Yes:
             try:
                 self.work_store.clear_errors()
                 self.refresh_work_state()
-                dialog.accept()
             except Exception as exc:
-                QMessageBox.warning(dialog, 'Ошибка', f'Не удалось очистить список: {type(exc).__name__}')
-
-        clear.clicked.connect(clear_errors)
-        dialog.exec()
+                QMessageBox.warning(self, 'Ошибка', f'Не удалось очистить список: {type(exc).__name__}')
 
     def forget_job(self):
         if self.work_store is None:
@@ -523,13 +566,21 @@ class Window(QMainWindow):
         except Exception as exc:
             QMessageBox.warning(self, 'Продолжение загрузки', f'Не удалось продолжить: {exc}')
 
-    def update_notification_count(self):
+    def append_operation_detail(self, message):
+        if self.event_group is not None:
+            QTreeWidgetItem(self.event_group, [message])
+        self.mark_notification(message)
+
+    def add_event(self, message):
+        self.events.insertTopLevelItem(0, QTreeWidgetItem([message]))
+        self.mark_notification(message)
+
+    def mark_notification(self, message):
         self.notification_count = 0 if self.notifications.isVisible() else 1
         self.notify_button.setIcon(self.notify_icon_unread if self.notification_count else self.notify_icon_idle)
         self.notify_button.setToolTip('Есть новые уведомления' if self.notification_count else 'Уведомления')
-        text = self.log.toPlainText().strip().splitlines()
-        if text:
-            self.status.setText(text[-1][:160])
+        if message.strip():
+            self.status.setText(message.strip().splitlines()[-1][:160])
 
     def show_notifications(self):
         if self.notifications.isVisible():
@@ -543,14 +594,15 @@ class Window(QMainWindow):
     def refresh_folder_status(self):
         if not hasattr(self, 'local_list'):
             return
+        self.update_destination_summary(self.path.text())
         statuses, local, note = inspect_destination(self.client, self.playlists, self.path.text().strip())
-        for row, label in enumerate(self.playlist_labels):
-            item = self.list.item(row)
+        for row, status in enumerate(statuses):
+            item = self.list.topLevelItem(row)
             if item is not None:
-                item.setText(f'{label}   ·   {statuses[row]}')
-                # Признак хранится отдельно от выделения пользователем.
-                item.setData(SAVED_ROLE, statuses[row] == 'Есть в папке')
-                item.setToolTip('Наличие папки и индекса; актуальность состава определяется при синхронизации.')
+                saved = status == 'Есть в папке'
+                item.setText(1, 'В папке' if saved else status)
+                item.setForeground(1, QColor('#c5f43b' if saved else '#a4a8ae'))
+                item.setToolTip(1, 'Наличие папки и индекса. Для проверки состава нажмите «Проверить синхронизацию».')
         self.local_list.clear()
         if note:
             self.local_list.addItem(note)
@@ -560,7 +612,7 @@ class Window(QMainWindow):
             self.local_list.addItems(local)
         else:
             self.local_list.addItem('Несопоставленных папок с индексом не найдено.')
-        self.tabs.setTabText(1, f'Только в папке ({len(local)})' if self.client is not None and not note else 'Только в папке')
+        self.nav_buttons[2].setText(f'Только в папке ({len(local)})' if self.client is not None and not note else 'Только в папке')
 
     def closeEvent(self, event):
         if self.thread is not None or self.auth_thread is not None:
@@ -628,7 +680,7 @@ class Window(QMainWindow):
 
     def authorization_error(self, message):
         if not self.auth_cancel.is_set():
-            self.log.append('Ошибка входа: ' + message)
+            self.add_event('Ошибка входа: ' + message)
             self.auth_code.setText('Не удалось выполнить вход. Подробности — в уведомлениях.')
 
     def authorization_finished(self):
@@ -653,7 +705,7 @@ class Window(QMainWindow):
     def update_progress(self, current, total, label):
         self.progress_bar.setRange(0, max(1, total))
         self.progress_bar.setValue(current)
-        self.progress_label.setText(f'Обработано треков: {current} из {total}  ·  {label}')
+        self.progress_label.setText(f'{current} из {total} треков')
         self.progress_panel.set_overall(current, total)
 
     def show_progress_panel(self):
@@ -685,18 +737,17 @@ class Window(QMainWindow):
             return
         self.token.clear()
         self.remember.setChecked(False)
-        self.log.append('Сохранённый токен удалён.')
+        self.add_event('Сохранённый токен удалён.')
 
     def loaded(self, result):
         self.client, self.playlists, sections = result
-        self.playlist_labels = []
+        self.account_status.setText('Аккаунт подключён')
         self.list.clear()
         self.library.clear()
         seen = set()
         for playlist in self.playlists:
             label = f'{playlist.title} ({playlist.track_count or 0} треков)'
-            self.playlist_labels.append(label)
-            self.list.addItem(label)
+            self.list.addTopLevelItem(QTreeWidgetItem([label]))
             owner = getattr(getattr(playlist, 'owner', None), 'uid', None) or self.client.me.account.uid
             seen.add((str(owner), str(playlist.kind)))
         for section in sections:
@@ -707,8 +758,7 @@ class Window(QMainWindow):
                 row = len(self.playlists)
                 self.playlists.append(collection)
                 label = f'♥ {collection.title} ({collection.track_count} треков)'
-                self.playlist_labels.append(label)
-                self.list.addItem(label)
+                self.list.addTopLevelItem(QTreeWidgetItem([label]))
                 parent.setData(0, Qt.ItemDataRole.UserRole, row)
                 parent.setToolTip(0, 'Двойной щелчок — выбрать для сохранения')
             if section['note']:
@@ -728,12 +778,12 @@ class Window(QMainWindow):
                         row = len(self.playlists)
                         self.playlists.append(playlist)
                         label = f'{playlist.title} — {section["title"]}'
-                        self.playlist_labels.append(label)
-                        self.list.addItem(label)
+                        self.list.addTopLevelItem(QTreeWidgetItem([label]))
                         tree_item.setData(0, Qt.ItemDataRole.UserRole, row)
                         tree_item.setToolTip(0, 'Двойной щелчок — выбрать для сохранения')
         self.refresh_folder_status()
-        self.log.append(f'Доступно плейлистов для синхронизации: {len(self.playlists)}')
+        self.filter_playlists()
+        self.add_event(f'Доступно плейлистов для синхронизации: {len(self.playlists)}')
         self.refresh_work_state()
         if self.work_store is not None and not self.resume_prompted:
             try:
@@ -742,17 +792,19 @@ class Window(QMainWindow):
                     self.resume_prompted = True
                     QTimer.singleShot(0, self.offer_resume)
             except Exception as exc:
-                self.log.append(f'Не удалось проверить прерванную загрузку: {type(exc).__name__}')
+                self.add_event(f'Не удалось проверить прерванную загрузку: {type(exc).__name__}')
 
     def select_library_item(self, item, column):
         row = item.data(0, Qt.ItemDataRole.UserRole)
-        if row is not None and 0 <= row < self.list.count():
-            target = self.list.item(row)
+        if row is not None and 0 <= row < self.list.topLevelItemCount():
+            target = self.list.topLevelItem(row)
+            self.search.clear()
+            self.open_page(0)
             target.setSelected(True)
             self.list.scrollToItem(target)
 
     def choose_folder(self):
-        path = QFileDialog.getExistingDirectory(self.settings_dialog, 'Выберите папку назначения', '',
+        path = QFileDialog.getExistingDirectory(self.settings_page, 'Выберите папку назначения', '',
                                                QFileDialog.Option.ShowDirsOnly | QFileDialog.Option.DontUseNativeDialog)
         if path:
             self.path.setText(path)
@@ -760,10 +812,10 @@ class Window(QMainWindow):
             try:
                 save_directory(path)
             except Exception as exc:
-                self.log.append(f'Не удалось сохранить папку: {exc}')
+                self.add_event(f'Не удалось сохранить папку: {exc}')
 
     def save(self):
-        rows = [self.list.row(item) for item in self.list.selectedItems()]
+        rows = [self.list.indexOfTopLevelItem(item) for item in self.list.selectedItems()]
         root = self.path.text().strip()
         if self.client is None or not rows or not root or not Path(root).is_dir():
             QMessageBox.warning(self, 'Недостаточно данных', 'Выберите плейлисты и существующую папку назначения.')
@@ -784,12 +836,12 @@ class Window(QMainWindow):
         try:
             save_directory(root)
         except Exception as exc:
-            self.log.append(f'Не удалось сохранить папку: {exc}')
+            self.add_event(f'Не удалось сохранить папку: {exc}')
         playlists = [self.playlists[row] for row in rows]
         self.prepare_plans(playlists, root)
 
     def verify_selected(self):
-        rows = [self.list.row(item) for item in self.list.selectedItems()]
+        rows = [self.list.indexOfTopLevelItem(item) for item in self.list.selectedItems()]
         root = self.path.text().strip()
         if self.client is None or not rows or not root or not Path(root).is_dir():
             QMessageBox.warning(self, 'Проверка', 'Выберите коллекции и доступную папку назначения.')
@@ -840,7 +892,7 @@ class Window(QMainWindow):
         close = QPushButton('Закрыть')
         close.clicked.connect(dialog.accept)
         layout.addWidget(close)
-        self.log.append('Проверка выбранных коллекций завершена.')
+        self.add_event('Проверка выбранных коллекций завершена.')
         dialog.exec()
 
     def prepare_plans(self, playlists, root):
@@ -862,7 +914,7 @@ class Window(QMainWindow):
         self.start(prepare, lambda plans: self.confirm_plans(plans, root, expected_volume))
 
     def shuffle(self):
-        rows = [self.list.row(item) for item in self.list.selectedItems()]
+        rows = [self.list.indexOfTopLevelItem(item) for item in self.list.selectedItems()]
         root = self.path.text().strip()
         if self.client is None or not rows or not root or not Path(root).is_dir():
             QMessageBox.warning(self, 'Недостаточно данных', 'Выберите плейлисты и существующую папку назначения.')
@@ -906,7 +958,7 @@ class Window(QMainWindow):
         buttons.rejected.connect(dialog.reject)
         layout.addWidget(buttons)
         if dialog.exec() != QDialog.DialogCode.Accepted:
-            self.log.append('Перемешивание отменено.')
+            self.add_event('Перемешивание отменено.')
             return
 
         def apply(report):
@@ -919,7 +971,7 @@ class Window(QMainWindow):
                     results.append(f'{plan["title"]}: ошибка {type(exc).__name__}: {exc}')
             return '\n'.join(results)
 
-        self.start(apply, self.log.append)
+        self.start(apply, self.add_event)
 
     def confirm_plans(self, plans, root, expected_volume):
         lines = []
@@ -957,7 +1009,7 @@ class Window(QMainWindow):
         buttons.rejected.connect(dialog.reject)
         layout.addWidget(buttons)
         if dialog.exec() != QDialog.DialogCode.Accepted:
-            self.log.append('Синхронизация отменена; файлы не изменены.')
+            self.add_event('Синхронизация отменена; файлы не изменены.')
             return
         candidates = [(plan, entry) for plan in plans for entry in plan.get('review_deletes', [])]
         if candidates:
@@ -982,7 +1034,7 @@ class Window(QMainWindow):
             review_buttons.rejected.connect(review.reject)
             review_layout.addWidget(review_buttons)
             if review.exec() != QDialog.DialogCode.Accepted:
-                self.log.append('Синхронизация отменена; файлы не изменены.')
+                self.add_event('Синхронизация отменена; файлы не изменены.')
                 return
             for number, (plan, entry) in enumerate(candidates):
                 if choices.item(number).checkState() == Qt.CheckState.Checked:
@@ -1004,7 +1056,6 @@ class Window(QMainWindow):
         self.progress_label.show()
         self.progress_bar.show()
         self.progress_panel.reset(total_tracks)
-        self.show_progress_panel()
 
         def apply(report):
             results = []
@@ -1063,10 +1114,15 @@ class Window(QMainWindow):
 
     def completed_save(self, result):
         self.refresh_work_state()
-        self.log.append(result['message'])
+        if self.event_group is not None:
+            self.event_group.setText(0, result['message'])
+            self.event_group = None
+            self.mark_notification(result['message'])
+        else:
+            self.add_event(result['message'])
         if self.retry_batches:
             count = sum(len(batch['keys']) for batch in self.retry_batches)
-            self.log.append(f'Доступен повтор для треков с ошибкой: {count}.')
+            self.add_event(f'Доступен повтор для треков с ошибкой: {count}.')
 
     def retry_failed(self):
         if not self.retry_batches or self.client is None:
@@ -1081,7 +1137,6 @@ class Window(QMainWindow):
         self.progress_label.show()
         self.progress_bar.show()
         self.progress_panel.reset(total)
-        self.show_progress_panel()
 
         def retry(report):
             results, processed = [], 0
