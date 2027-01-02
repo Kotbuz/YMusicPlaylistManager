@@ -18,9 +18,10 @@ def run_check(report_path):
         import requests
         from yandex_music import Client
         import app.main as application
+        from app.updates import current_version
 
         application.load_token = lambda: None
-        application.load_settings = lambda: {}
+        application.load_settings = lambda: {'auto_update_check': False}
         app = QApplication.instance() or QApplication([])
         translator = application.install_russian(app)
         check_buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Yes | QDialogButtonBox.StandardButton.No)
@@ -69,7 +70,8 @@ def run_check(report_path):
             if result.failed_keys or build_plan(client, collection, root)['existing'] != 1:
                 raise RuntimeError('Не прошла проверка записи тестового файла и индекса.')
         window.close()
-        report.update(ok=True, keyring_backend=backend, gui='created', local_file_test='passed', locale='ru', icon='loaded')
+        report.update(ok=True, keyring_backend=backend, gui='created', local_file_test='passed',
+                      locale='ru', icon='loaded', version=current_version())
     except Exception as exc:
         report['error'] = f'{type(exc).__name__}: {exc}'
     Path(report_path).write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding='utf-8')

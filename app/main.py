@@ -23,6 +23,7 @@ from app.settings import delete_token, load_parallelism, load_settings, load_tok
 from app.shuffle import apply_shuffle, build_shuffle_plan
 from app.sync import apply_deletions, build_plan, establish_baselines, location
 from app.theme import STYLESHEET
+from app.update_panel import UpdatePanel
 from app.volume import volume_identity
 from app.verification import format_verification, verify_collection
 from app.work_state import WorkStore, describe_collection, resolve_collection
@@ -228,6 +229,9 @@ class Window(QMainWindow):
         limit_hint.setWordWrap(True)
         download_options.addWidget(limit_hint)
         settings_layout.addWidget(downloads)
+        self.updates = UpdatePanel(self)
+        self.updates.new_version.connect(self.add_event)
+        settings_layout.addWidget(self.updates)
         settings_layout.addStretch()
         self.destination_summary = QLabel('Папка назначения не выбрана')
         self.destination_summary.setWordWrap(True)
@@ -363,7 +367,9 @@ class Window(QMainWindow):
         except Exception as exc:
             self.add_event(f'Не удалось прочитать состояние загрузок: {type(exc).__name__}. Сохранение заданий недоступно.')
         try:
-            self.path.setText(load_settings().get('directory', ''))
+            settings = load_settings()
+            self.path.setText(settings.get('directory', ''))
+            self.updates.configure(settings.get('auto_update_check') is not False)
         except Exception as exc:
             self.add_event(f'Не удалось прочитать настройки: {exc}')
         try:
@@ -615,10 +621,15 @@ class Window(QMainWindow):
         self.nav_buttons[2].setText(f'Только в папке ({len(local)})' if self.client is not None and not note else 'Только в папке')
 
     def closeEvent(self, event):
+        if self.updates.operation == 'download':
+            QMessageBox.information(self, 'Идёт обновление', 'Дождитесь окончания загрузки установщика.')
+            event.ignore()
+            return
         if self.thread is not None or self.auth_thread is not None:
             QMessageBox.information(self, 'Идёт работа', 'Дождитесь окончания операции перед закрытием окна.')
             event.ignore()
         else:
+            self.updates.discard_installer()
             event.accept()
 
     def begin_authorization(self):

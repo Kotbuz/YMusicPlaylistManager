@@ -47,9 +47,13 @@ jobs:
       - name: Проверить приложение
         run: python -m pytest -v -s
       - name: Собрать приложение
+        env:
+          APP_VERSION: ${{ steps.version.outputs.version }}
         run: python -m PyInstaller --noconfirm YMusicPlaylistManager.spec
       - name: Проверить собранный EXE
         shell: pwsh
+        env:
+          APP_VERSION: ${{ steps.version.outputs.version }}
         run: |
           $report = Join-Path $PWD 'build\self-test.json'
           $exe = Join-Path $PWD 'dist\YMusicPlaylistManager\YMusicPlaylistManager.exe'
@@ -57,6 +61,7 @@ jobs:
           if ($process.ExitCode -ne 0 -or -not (Test-Path -LiteralPath $report)) { throw 'Самопроверка EXE завершилась ошибкой.' }
           $result = Get-Content -LiteralPath $report -Raw -Encoding UTF8 | ConvertFrom-Json
           if (-not $result.ok -or -not $result.frozen) { throw 'Самопроверка не подтвердила работоспособность сборки.' }
+          if ($result.version -cne $env:APP_VERSION) { throw 'Версия EXE отличается от версии сборки.' }
           Get-Content -LiteralPath $report -Encoding UTF8
       - name: Подготовить архив
         shell: pwsh
@@ -94,6 +99,7 @@ jobs:
           if ($p.ExitCode -ne 0 -or -not (Test-Path -LiteralPath $report)) { throw 'Установленная программа не прошла самопроверку.' }
           $result = Get-Content -LiteralPath $report -Raw -Encoding UTF8 | ConvertFrom-Json
           if (-not $result.ok -or -not $result.frozen) { throw 'Самопроверка установленной программы не подтверждена.' }
+          if ($result.version -cne $env:APP_VERSION) { throw 'Версия установленного приложения отличается от версии установщика.' }
           $uninstaller = Join-Path $installDir 'unins000.exe'
           $p = Start-Process -FilePath $uninstaller -ArgumentList @('/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART') -WindowStyle Hidden -Wait -PassThru
           if ($p.ExitCode -ne 0 -or (Test-Path -LiteralPath $installedExe)) { throw 'Тестовое удаление приложения завершилось ошибкой.' }

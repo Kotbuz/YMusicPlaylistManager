@@ -35,6 +35,14 @@ def save_directory(directory):
     write_json(path, data)
 
 
+def save_auto_update_check(enabled):
+    data = load_settings()
+    data['auto_update_check'] = enabled
+    path = settings_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    write_json(path, data)
+
+
 def load_parallelism():
     value = load_settings().get('parallelism', 3)
     return value if isinstance(value, int) and not isinstance(value, bool) and 1 <= value <= 8 else 3
