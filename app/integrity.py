@@ -15,14 +15,30 @@ def digest(path):
     return result.hexdigest()
 
 
-def fingerprints(index):
-    value = index.get('fingerprints', {})
+def valid_digest(value):
+    return isinstance(value, str) and len(value) == 64 and all(c in '0123456789abcdef' for c in value)
+
+
+def fingerprints(index, field='fingerprints'):
+    value = index.get(field, {})
     if not isinstance(value, dict):
         raise ValueError('Некорректные контрольные суммы в индексе.')
     for key, value in value.items():
-        if key not in index['tracks'] or not isinstance(value, str) or len(value) != 64 or any(c not in '0123456789abcdef' for c in value):
+        if key not in index['tracks'] or not valid_digest(value):
             raise ValueError('Некорректная контрольная сумма в индексе.')
-    return index.get('fingerprints', {})
+    return index.get(field, {})
+
+
+def record_track(index, record):
+    key = record['key']
+    index['tracks'][key] = record['name']
+    index.setdefault('fingerprints', {})[key] = record['digest']
+    if record.get('prefix') is not None:
+        index.setdefault('shuffle_prefixes', {})[key] = record['prefix']
+    if record.get('source') is not None:
+        index.setdefault('local_replacements', {})[key] = record['source']
+    else:
+        index.get('local_replacements', {}).pop(key, None)
 
 
 def begin_operation(folder, record):
@@ -41,7 +57,8 @@ def recover_operation(folder, index):
     name = validate_name(record['name'])
     key, kind = record['key'], record['kind']
     expected = record['digest']
-    if not isinstance(key, str) or not isinstance(expected, str) or len(expected) != 64 or any(c not in '0123456789abcdef' for c in expected):
+    if (not isinstance(key, str) or not valid_digest(expected)
+            or (record.get('source') is not None and not valid_digest(record['source']))):
         raise ValueError('Некорректный журнал операции.')
     path = folder / name
     if path.is_symlink():
@@ -57,27 +74,35 @@ def recover_operation(folder, index):
         index['tracks'].pop(key, None)
         index.get('fingerprints', {}).pop(key, None)
         index.get('shuffle_prefixes', {}).pop(key, None)
+        index.get('local_replacements', {}).pop(key, None)
         write_json(folder / '.ympm-index.json', index)
         journal.unlink()
         return f'Индекс обновлён после удаления: {name}'
-    if kind == 'add':
+    if kind in ('add', 'replace'):
         temp = validate_name(record['temp'])
         if not temp.startswith('.ympm-') or not temp.endswith('.tmp') or temp == name:
             raise ValueError('Некорректный временный файл в журнале.')
         staged = folder / temp
         if index['tracks'].get(key) not in (None, name) or staged.is_symlink():
             raise ValueError('Индекс не соответствует журналу записи.')
-        if path.exists():
+        if kind == 'replace':
+            old = record.get('previous_digest')
+            if (not valid_digest(old) or index['tracks'].get(key) != name or
+                    fingerprints(index).get(key) not in (old, expected) or not path.is_file()):
+                raise ValueError('Индекс не соответствует журналу замены.')
+            current = digest(path)
+            if current == old and staged.is_file() and digest(staged) == expected:
+                os.replace(staged, path)
+            elif current != expected or staged.exists():
+                raise ValueError('Неоднозначный результат замены; требуется ручная проверка.')
+        elif path.exists():
             if not path.is_file() or digest(path) != expected or staged.exists():
                 raise ValueError('Неоднозначный результат записи; требуется ручная проверка.')
         elif staged.is_file() and digest(staged) == expected:
             os.rename(staged, path)
         else:
             raise ValueError('Временный файл записи отсутствует или изменён; требуется ручная проверка.')
-        index['tracks'][key] = name
-        index.setdefault('fingerprints', {})[key] = expected
-        if record.get('prefix') is not None:
-            index.setdefault('shuffle_prefixes', {})[key] = record['prefix']
+        record_track(index, record)
         write_json(folder / '.ympm-index.json', index)
         journal.unlink()
         return f'Восстановлена запись: {name}'

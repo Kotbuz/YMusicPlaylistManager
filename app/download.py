@@ -4,6 +4,7 @@ import os
 import tempfile
 import threading
 import uuid
+from collections import Counter
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from dataclasses import dataclass
 from pathlib import Path
@@ -16,7 +17,7 @@ from app.control import OperationCancelled, check_cancel
 from app.diagnostics import TrackFailure, describe_saved, diagnose
 from app.download_requests import DOWNLOAD_REQUESTS, PacedRequest
 from app.files import safe_name
-from app.integrity import begin_operation, digest, fingerprints
+from app.integrity import begin_operation, digest, fingerprints, record_track
 from app.naming import available_name, migrate_names, write_json
 from app.shuffle import name_for_new_file
 from app.sync import keys_from_playlist, location, read_index
@@ -37,8 +38,8 @@ class SaveResult:
 
 def save_playlist(client, playlist, root, report, expected_keys=None, on_track_done=lambda label: None,
                   cancel=None, only_keys=None, on_track_result=lambda key, status, error: None,
-                  parallelism=3, on_transfer=lambda event: None):
-    from mutagen.id3 import ID3, TIT2, TPE1, TALB
+                  parallelism=3, on_transfer=lambda event: None, replacements=None, replace_existing=None):
+    from mutagen.id3 import ID3, ID3NoHeaderError, TIT2, TPE1, TALB
     from yandex_music import Client, DownloadInfo
 
     if not isinstance(parallelism, int) or isinstance(parallelism, bool) or not 1 <= parallelism <= 8:
@@ -68,8 +69,53 @@ def save_playlist(client, playlist, root, report, expected_keys=None, on_track_d
             items.append((key, track_id, item))
 
     local = threading.local()
+    replacements = replacements or {}
+    indexed_names = Counter(name.casefold() for name in index['tracks'].values())
+    source_checksums = fingerprints(index, 'local_replacements')
+
+    def prepare_local(item, track_id, transfer_id, replacement):
+        track = getattr(item, 'track', None)
+        name = f'Трек {track_id}'
+        fd, temp_name = tempfile.mkstemp(prefix='.ympm-', suffix='.tmp', dir=folder)
+        try:
+            with os.fdopen(fd, 'wb') as output, replacement.path.open('rb') as source:
+                report(f'{playlist.title} · Копирование локального MP3: {replacement.filename}')
+                while block := source.read(1024 * 1024):
+                    check_cancel(cancel)
+                    output.write(block)
+            if digest(Path(temp_name)) != replacement.checksum:
+                raise ValueError('Локальная копия изменилась. Выберите MP3 заново.')
+            try:
+                tags = ID3(temp_name)
+            except ID3NoHeaderError:
+                tags = ID3()
+            artists = ', '.join(a.name for a in (getattr(track, 'artists', None) or []) if a.name)
+            artists = artists or str(tags.get('TPE1', '')) or 'Unknown'
+            title = getattr(track, 'title', None) or str(tags.get('TIT2', '')) or Path(replacement.filename).stem
+            albums = getattr(track, 'albums', None) or []
+            album = getattr(albums[0], 'title', '') if albums else str(tags.get('TALB', ''))
+            name = f'{artists} — {title}'
+            on_transfer({'id': transfer_id, 'collection': playlist.title, 'title': name, 'phase': 'processing'})
+            tags.add(TIT2(encoding=0, text=safe_name(title)))
+            tags.add(TPE1(encoding=0, text=safe_name(artists)))
+            tags.add(TALB(encoding=0, text=safe_name(album)))
+            tags.save(temp_name, v2_version=3)
+            with open(temp_name, 'r+b') as stream:
+                os.fsync(stream.fileno())
+            checksum = digest(Path(temp_name))
+            check_cancel(cancel)
+            return {'temp': temp_name, 'checksum': checksum, 'source': replacement.checksum,
+                    'stem': safe_name(f'{artists} - {title}', limit=150), 'transfer': {}, 'title': name}
+        except BaseException as exc:
+            Path(temp_name).unlink(missing_ok=True)
+            if isinstance(exc, Exception) and not isinstance(exc, OperationCancelled):
+                raise TrackFailure('копирование локального MP3', exc, name) from exc
+            raise
 
     def prepare(item, track_id, transfer_id):
+        replacement = replacements.get(track_id)
+        if replacement is not None:
+            return prepare_local(item, track_id, transfer_id, replacement)
         temp_name = None
         stage = 'получение данных трека'
         embedded = getattr(item, 'track', None)
@@ -147,7 +193,7 @@ def save_playlist(client, playlist, root, report, expected_keys=None, on_track_d
                 raise TrackFailure(stage, exc, display) from exc
             raise
 
-    added = skipped = failed = unavailable = 0
+    added = replaced = skipped = failed = unavailable = 0
     errors, failed_keys, attempted_keys = [], set(), set()
     cancelled = False
     halted = False
@@ -177,24 +223,33 @@ def save_playlist(client, playlist, root, report, expected_keys=None, on_track_d
                 next_item += 1
                 try:
                     previous = index['tracks'].get(key)
+                    previous_digest = None
                     if previous:
                         path = folder / previous
                         if path.parent != folder or path.name != previous:
                             raise ValueError('Недопустимый путь в индексе.')
                         if path.is_file():
-                            if path.is_symlink() or key not in fingerprints(index) or digest(path) != fingerprints(index)[key]:
+                            original = fingerprints(index).get(key)
+                            if (path.is_symlink() or indexed_names[previous.casefold()] != 1
+                                    or original is None or digest(path) != original):
                                 report(f'Оставлен без изменений: {previous} — файл изменён или не проверен.')
                                 status = 'unchanged'
                             else:
                                 status = 'success'
-                            skipped += 1
-                            record(key, track_id, status)
-                            continue
+                            replacement = replacements.get(track_id)
+                            if (status == 'success' and replacement is not None
+                                    and source_checksums.get(key) != replacement.checksum
+                                    and (replace_existing is None or key in replace_existing)):
+                                previous_digest = original
+                            else:
+                                skipped += 1
+                                record(key, track_id, status)
+                                continue
                     transfer_id = uuid.uuid4().hex
                     on_transfer({'id': transfer_id, 'collection': playlist.title,
                                  'title': f'Трек {track_id}', 'phase': 'preparing'})
                     future = executor.submit(prepare, item, track_id, transfer_id)
-                    pending[future] = (key, track_id, previous, transfer_id)
+                    pending[future] = (key, track_id, previous, previous_digest, transfer_id)
                 except Exception as exc:
                     failed += 1
                     failed_keys.add(key)
@@ -205,7 +260,7 @@ def save_playlist(client, playlist, root, report, expected_keys=None, on_track_d
                 break
             done, _ = wait(pending, timeout=0.1, return_when=FIRST_COMPLETED)
             for future in done:
-                key, track_id, previous, transfer_id = pending.pop(future)
+                key, track_id, previous, previous_digest, transfer_id = pending.pop(future)
                 prepared = None
                 try:
                     prepared = future.result()
@@ -221,23 +276,30 @@ def save_playlist(client, playlist, root, report, expected_keys=None, on_track_d
                     else:
                         name = available_name(folder, prepared['stem'], index, key)
                     path = folder / name
-                    if path.exists():
+                    if previous_digest is not None:
+                        if path.is_symlink() or not path.is_file() or digest(path) != previous_digest:
+                            raise FileExistsError('Файл в папке изменился после проверки; замена отменена.')
+                    elif path.exists() or path.is_symlink():
                         raise FileExistsError('Файл с таким именем уже существует; он не изменён.')
                     check_cancel(cancel)
-                    begin_operation(folder, {'kind': 'add', 'key': key, 'name': name,
-                        'temp': Path(prepared['temp']).name, 'digest': prepared['checksum'], 'prefix': prefix})
+                    record_data = {'kind': 'replace' if previous_digest is not None else 'add',
+                                   'key': key, 'name': name, 'temp': Path(prepared['temp']).name,
+                                   'digest': prepared['checksum'], 'prefix': prefix,
+                                   'previous_digest': previous_digest, 'source': prepared.get('source')}
+                    begin_operation(folder, record_data)
                     preserve_temp.add(prepared['temp'])
                     if os.name != 'nt':
                         raise OSError('Запись поддерживается только в Windows.')
-                    os.rename(prepared['temp'], path)
-                    index['tracks'][key] = name
-                    index.setdefault('fingerprints', {})[key] = prepared['checksum']
-                    if prefix is not None:
-                        index.setdefault('shuffle_prefixes', {})[key] = prefix
+                    if previous_digest is not None:
+                        os.replace(prepared['temp'], path)
+                        replaced += 1
+                    else:
+                        os.rename(prepared['temp'], path)
+                        added += 1
+                    record_track(index, record_data)
                     write_json(index_path, index)
                     (folder / '.ympm-operation.json').unlink()
                     preserve_temp.discard(prepared['temp'])
-                    added += 1
                     on_transfer({'id': transfer_id, 'phase': 'done', **prepared['transfer']})
                     record(key, track_id, 'success')
                 except OperationCancelled:
@@ -280,6 +342,8 @@ def save_playlist(client, playlist, root, report, expected_keys=None, on_track_d
     cancelled = cancelled or bool(cancel is not None and cancel.is_set())
     summary = (f'Готово. Переименовано: {renamed}, добавлено: {added}, пропущено: {skipped}, '
                f'недоступно: {unavailable}, ошибок: {failed}.\nПапка: {folder}')
+    if replaced:
+        summary += f'\nЗаменено локальными MP3: {replaced}.'
     if errors:
         summary += '\n\n' + '\n'.join(errors)
     if cancelled:

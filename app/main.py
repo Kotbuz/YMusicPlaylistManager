@@ -10,7 +10,7 @@ from PySide6.QtWidgets import (QAbstractItemView, QApplication, QCheckBox, QDial
     QProgressBar, QPushButton, QScrollArea, QSizePolicy, QSpinBox, QHeaderView, QStackedWidget, QTabWidget, QTextEdit, QTreeWidget, QTreeWidgetItem, QVBoxLayout, QWidget)
 
 from app.auth import AuthError, VERIFY_URL, authenticate
-from app.collections import Collection
+from app.collections import Collection, fetch_collection
 from app.control import OperationCancelled, check_cancel
 from app.diagnostics import describe_saved, diagnose
 from app.folder_status import inspect_destination
@@ -19,6 +19,8 @@ from app.notification_icon import notification_icon
 from app.progress_panel import ProgressPanel
 from app.library import load_library
 from app.localization import install_russian
+from app.local_replacements import load_replacements
+from app.replacement_dialog import ReplacementDialog
 from app.settings import delete_token, load_parallelism, load_settings, load_token, save_directory, save_parallelism, save_token
 from app.shuffle import apply_shuffle, build_shuffle_plan
 from app.sync import apply_deletions, build_plan, establish_baselines, location
@@ -292,6 +294,9 @@ class Window(QMainWindow):
         self.verify_button.clicked.connect(self.verify_selected)
         actions.addWidget(self.verify_button, 1)
         left_box.addLayout(actions)
+        self.replacement_button = QPushButton('Подставить свой файл…')
+        self.replacement_button.clicked.connect(self.choose_replacement)
+        left_box.addWidget(self.replacement_button, alignment=Qt.AlignmentFlag.AlignLeft)
         jobs = QHBoxLayout()
         self.retry_button = QPushButton('Повторить ошибки')
         self.retry_button.setEnabled(False)
@@ -395,6 +400,7 @@ class Window(QMainWindow):
         self.save_button.setEnabled(False)
         self.shuffle_button.setEnabled(False)
         self.verify_button.setEnabled(False)
+        self.replacement_button.setEnabled(False)
         self.retry_button.setEnabled(False)
         self.resume_button.setEnabled(False)
         self.errors_button.setEnabled(False)
@@ -444,6 +450,7 @@ class Window(QMainWindow):
         self.save_button.setEnabled(True)
         self.shuffle_button.setEnabled(True)
         self.verify_button.setEnabled(True)
+        self.replacement_button.setEnabled(True)
         self.cancel_button.setEnabled(False)
         self.cancel_button.setText('Остановить')
         self.progress_panel.finish()
@@ -672,6 +679,7 @@ class Window(QMainWindow):
         self.save_button.setEnabled(False)
         self.shuffle_button.setEnabled(False)
         self.verify_button.setEnabled(False)
+        self.replacement_button.setEnabled(False)
         self.retry_button.setEnabled(False)
         self.resume_button.setEnabled(False)
         self.errors_button.setEnabled(False)
@@ -705,6 +713,7 @@ class Window(QMainWindow):
         self.save_button.setEnabled(True)
         self.shuffle_button.setEnabled(True)
         self.verify_button.setEnabled(True)
+        self.replacement_button.setEnabled(True)
         self.refresh_work_state()
         if token:
             self.auth_dialog.accept()
@@ -852,6 +861,52 @@ class Window(QMainWindow):
         playlists = [self.playlists[row] for row in rows]
         self.prepare_plans(playlists, root)
 
+    def choose_replacement(self):
+        selected = self.list.selectedItems()
+        if self.client is None or len(selected) != 1:
+            QMessageBox.information(self, 'Локальный MP3', 'Выберите одну коллекцию, чтобы открыть список её треков.')
+            return
+        client = self.client
+        collection = self.playlists[self.list.indexOfTopLevelItem(selected[0])]
+        account = client.me.account.uid
+
+        def load(report):
+            report(f'Загрузка списка треков: {collection.title}')
+            owner, _ = location(client, collection, '.')
+            full, _ = fetch_collection(client, collection, owner)
+            items = {str(item.id): getattr(item, 'track', None) for item in (getattr(full, 'tracks', None) or [])
+                     if getattr(item, 'id', None) is not None}
+            missing = [key for key, track in items.items() if not getattr(track, 'title', None)]
+            for start in range(0, len(missing), 50):
+                try:
+                    details = client.tracks(missing[start:start + 50]) or []
+                except Exception:
+                    # Идентификаторы пригодны для выбора даже без ответа каталога.
+                    break
+                for track in details:
+                    key = str(getattr(track, 'id', ''))
+                    if key in items:
+                        items[key] = track
+            tracks = {}
+            for track_id, track in items.items():
+                artist = ', '.join(a.name for a in (getattr(track, 'artists', None) or []) if a.name)
+                title = getattr(track, 'title', None) or ''
+                tracks[track_id] = (title, artist)
+            return tracks
+
+        def show(tracks):
+            if not tracks:
+                QMessageBox.information(self, 'Локальный MP3', 'В коллекции нет треков для выбора.')
+                return
+            try:
+                dialog = ReplacementDialog(self, account, collection.title, tracks)
+            except (ValueError, RuntimeError, OSError) as exc:
+                QMessageBox.warning(self, 'Локальный MP3', f'Не удалось прочитать список замен. {exc}')
+                return
+            dialog.exec()
+
+        self.start(load, show)
+
     def verify_selected(self):
         rows = [self.list.indexOfTopLevelItem(item) for item in self.list.selectedItems()]
         root = self.path.text().strip()
@@ -948,9 +1003,10 @@ class Window(QMainWindow):
 
         def prepare(report):
             plans = []
+            replacements = load_replacements(self.client.me.account.uid)
             for playlist in playlists:
                 report(f'Подготовка плана: {playlist.title}')
-                plans.append(build_plan(self.client, playlist, root, report))
+                plans.append(build_plan(self.client, playlist, root, report, replacements))
             return plans
 
         self.start(prepare, lambda plans: self.confirm_plans(plans, root, expected_volume))
@@ -1023,6 +1079,8 @@ class Window(QMainWindow):
                          f'удалить: {len(plan["deletes"])}.')
             for entry in plan['deletes']:
                 lines.append('  УДАЛИТЬ: ' + entry['name'])
+            for name in plan.get('replace', {}).values():
+                lines.append('  ЗАМЕНИТЬ ЛОКАЛЬНЫМ MP3: ' + name)
             for conflict in plan['conflicts']:
                 label = 'ПРОВЕРИТЬ' if conflict.endswith('требуется отдельная проверка') else 'НЕ УДАЛЯТЬ'
                 lines.append(f'  {label}: {conflict}')
@@ -1133,7 +1191,8 @@ class Window(QMainWindow):
 
                     result = save_playlist(self.client, playlist, root, report, plan['keys'], track_done,
                                            self.cancel_event, on_track_result=track_result, parallelism=parallelism,
-                                           on_transfer=self.worker.transfer.emit)
+                                           on_transfer=self.worker.transfer.emit,
+                                           replacements=plan.get('replacements'), replace_existing=plan.get('replace', {}))
                     results.append(f'{playlist.title}:\nУдалено: {len(plan["deletes"])}. {result.summary}')
                     if result.cancelled or len(result.attempted_keys) < len(plan['keys']):
                         interrupted = True
@@ -1205,9 +1264,11 @@ class Window(QMainWindow):
                     def track_result(key, status, reason):
                         self.work_store.record_result(descriptor, batch['root'], batch['volume'],
                                                       batch['snapshot'], key, status, reason)
+                    replacements = load_replacements(self.client.me.account.uid)
                     result = save_playlist(self.client, batch['playlist'], batch['root'], report,
                                            batch['snapshot'], track_done, self.cancel_event, batch['keys'], track_result,
-                                           parallelism=parallelism, on_transfer=self.worker.transfer.emit)
+                                           parallelism=parallelism, on_transfer=self.worker.transfer.emit,
+                                           replacements=replacements)
                     results.append(f'{batch["playlist"].title}:\n{result.summary}')
                     if result.cancelled:
                         break

@@ -31,6 +31,7 @@ def read_index(folder):
             raise ValueError('Недопустимый идентификатор в индексе.')
         validate_name(name)
     fingerprints(data)
+    fingerprints(data, 'local_replacements')
     return data
 
 
@@ -56,7 +57,7 @@ def keys_from_playlist(full):
     return keys
 
 
-def build_plan(client, playlist, root, report=lambda message: None):
+def build_plan(client, playlist, root, report=lambda message: None, replacements=None):
     owner, folder = location(client, playlist, root)
     if folder.is_symlink():
         raise ValueError('Папка плейлиста является ссылкой; синхронизация остановлена.')
@@ -110,8 +111,15 @@ def build_plan(client, playlist, root, report=lambda message: None):
         if key in indexed and key in checksums and key in current_files and current_files[key] != checksums[key]:
             conflicts.append(f'{indexed[key]}: файл изменён вручную; оставлен без изменений')
     existing = sum(1 for key in keys if key in current_files)
+    replacements = replacements or {}
+    local_sources = fingerprints(index, 'local_replacements')
+    replace = {key: indexed[key] for key in keys
+               if key in current_files and current_files[key] == checksums.get(key)
+               and (source := replacements.get(key.rsplit(':', 1)[0])) is not None
+               and local_sources.get(key) != source.checksum}
     return {'playlist': playlist, 'owner': owner, 'folder': folder, 'keys': keys,
-            'index': index, 'add': len(keys) - existing, 'existing': existing,
+            'index': index, 'add': len(keys) - existing, 'existing': existing - len(replace),
+            'replace': replace, 'replacements': replacements,
             'deletes': deletes, 'review_deletes': review_deletes, 'conflicts': conflicts, 'legacy': legacy,
             'allow_deletions': allow_deletions}
 
@@ -160,6 +168,7 @@ def apply_deletions(client, plan, report=lambda message: None, cancel=None):
         del index['tracks'][entry['key']]
         index.get('fingerprints', {}).pop(entry['key'], None)
         index.get('shuffle_prefixes', {}).pop(entry['key'], None)
+        index.get('local_replacements', {}).pop(entry['key'], None)
         write_json(folder / '.ympm-index.json', index)
         (folder / '.ympm-operation.json').unlink()
         deleted.append(entry['name'])
