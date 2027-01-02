@@ -43,15 +43,30 @@ def verify_collection(client, collection, root, cancel=None):
     check_cancel(cancel)
     keys = keys_from_playlist(full)
     labels = _track_names(full.tracks, keys)
-    result = {'title': collection.title, 'folder': folder, 'total': len(keys),
+    return _verify_files(collection.title, folder, keys, labels, complete, cancel)
+
+
+def verify_local_folder(folder, cancel=None):
+    """Проверяет все записи индекса папки без обращения к сервису."""
+    return _verify_files(folder.name, folder, None, {}, False, cancel)
+
+
+def _verify_files(title, folder, keys, labels, complete, cancel):
+    check_cancel(cancel)
+    if folder.is_symlink() or folder.is_junction():
+        raise ValueError('Папка коллекции является ссылкой; проверка остановлена.')
+    local_only = keys is None
+    result = {'title': title, 'folder': folder, 'total': len(keys or ()),
               'verified': 0, 'missing': [], 'changed': [], 'unverified': [],
               'unmatched': [], 'extra': [], 'warnings': [], 'complete': complete}
-    if not complete:
+    if local_only:
+        result['warnings'].append('Проверены записи локального индекса. Состав с Яндекс Музыкой не сверялся.')
+    elif not complete:
         result['warnings'].append('Полнота списка сервиса не подтверждена; результаты относятся только к полученным трекам.')
     try:
         folder_stat = folder.stat()
     except FileNotFoundError:
-        result['missing'] = [labels[key] for key in keys]
+        result['missing'] = [labels[key] for key in keys or ()]
         result['warnings'].append('Папка коллекции ещё не создана.')
         return result
     if not stat.S_ISDIR(folder_stat.st_mode):
@@ -60,7 +75,7 @@ def verify_collection(client, collection, root, cancel=None):
         index_stat = (folder / '.ympm-index.json').lstat()
     except FileNotFoundError:
         result['warnings'].append('Индекс приложения отсутствует; нельзя надёжно сопоставить файлы и треки.')
-        result['unverified'] = [labels[key] for key in keys]
+        result['unverified'] = [labels[key] for key in keys or ()]
         return result
     if not stat.S_ISREG(index_stat.st_mode):
         raise ValueError('Индекс не является обычным файлом.')
@@ -68,6 +83,10 @@ def verify_collection(client, collection, root, cancel=None):
     if (folder / '.ympm-operation.json').exists() or (folder / '.ympm-rename.json').exists():
         result['warnings'].append('Обнаружена незавершённая операция; сначала требуется восстановление при синхронизации.')
     indexed = index['tracks']
+    if local_only:
+        keys = list(indexed)
+        labels = indexed
+        result['total'] = len(keys)
     sums = fingerprints(index)
     repeated = Counter(name.casefold() for name in indexed.values())
     for key in keys:

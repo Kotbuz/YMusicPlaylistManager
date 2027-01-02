@@ -225,6 +225,10 @@ class ResumeTests(unittest.TestCase):
             write_json(folder / '.ympm-index.json', {'version': 1, 'tracks': {'1:1': track.name},
                                                        'fingerprints': {'1:1': digest(track)}})
             before = {item.name: item.read_bytes() for item in folder.iterdir()}
+            local_only = Path(root) / 'Только локальная папка'
+            local_only.mkdir()
+            write_json(local_only / '.ympm-index.json', {'version': 1, 'tracks': {'4:1': 'missing.mp3'}})
+            (Path(root) / 'Посторонняя папка').mkdir()
             with patch.object(application, 'load_settings', return_value={}), \
                  patch.object(application, 'load_token', return_value=None), \
                  patch.object(application, 'WorkStore', return_value=store):
@@ -232,16 +236,23 @@ class ResumeTests(unittest.TestCase):
             window.client = client
             window.playlists = [album]
             window.list.addTopLevelItem(application.QTreeWidgetItem(['Test']))
-            window.list.topLevelItem(0).setSelected(True)
             window.path.setText(root)
-            with patch.object(window, 'show_verification') as show:
-                window.verify_selected()
-                deadline = time.monotonic() + 10
-                while window.thread is not None and time.monotonic() < deadline:
+            for selected in (True, False):
+                window.list.topLevelItem(0).setSelected(selected)
+                with patch.object(window, 'show_verification') as show:
+                    window.verify_selected()
+                    deadline = time.monotonic() + 10
+                    while window.thread is not None and time.monotonic() < deadline:
+                        self.app.processEvents()
+                        time.sleep(0.01)
                     self.app.processEvents()
-                    time.sleep(0.01)
-                self.app.processEvents()
-                show.assert_called_once()
-                self.assertIn('контрольные суммы всех файлов совпадают', show.call_args.args[0])
+                    show.assert_called_once()
+                    result = show.call_args.args[0]
+                    self.assertIn('контрольные суммы всех файлов совпадают', result)
+                    self.assertEqual(local_only.name in result, not selected)
+                    self.assertNotIn('Посторонняя папка', result)
+                    if not selected:
+                        self.assertIn('ОТСУТСТВУЕТ:', result)
+                        self.assertIn('Состав с Яндекс Музыкой не сверялся', result)
             self.assertEqual({item.name: item.read_bytes() for item in folder.iterdir()}, before)
             window.close()

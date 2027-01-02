@@ -25,7 +25,7 @@ from app.sync import apply_deletions, build_plan, establish_baselines, location
 from app.theme import STYLESHEET
 from app.update_panel import UpdatePanel
 from app.volume import volume_identity
-from app.verification import format_verification, verify_collection
+from app.verification import format_verification, verify_collection, verify_local_folder
 from app.work_state import WorkStore, describe_collection, resolve_collection
 from app.download import save_playlist
 
@@ -288,6 +288,7 @@ class Window(QMainWindow):
         self.shuffle_button.clicked.connect(self.shuffle)
         actions.addWidget(self.shuffle_button, 1)
         self.verify_button = QPushButton('Проверить синхронизацию')
+        self.verify_button.setToolTip('Проверить выбранные коллекции или все папки с индексом, если ничего не выбрано.')
         self.verify_button.clicked.connect(self.verify_selected)
         actions.addWidget(self.verify_button, 1)
         left_box.addLayout(actions)
@@ -854,8 +855,11 @@ class Window(QMainWindow):
     def verify_selected(self):
         rows = [self.list.indexOfTopLevelItem(item) for item in self.list.selectedItems()]
         root = self.path.text().strip()
-        if self.client is None or not rows or not root or not Path(root).is_dir():
-            QMessageBox.warning(self, 'Проверка', 'Выберите коллекции и доступную папку назначения.')
+        if not root or not Path(root).is_dir():
+            QMessageBox.warning(self, 'Проверка', 'Выберите доступную папку назначения.')
+            return
+        if rows and self.client is None:
+            QMessageBox.warning(self, 'Проверка', 'Загрузите коллекцию для проверки выбранных плейлистов.')
             return
         try:
             root = str(Path(root).resolve())
@@ -863,17 +867,44 @@ class Window(QMainWindow):
         except Exception as exc:
             QMessageBox.warning(self, 'Проверка', f'Не удалось проверить носитель: {type(exc).__name__}')
             return
-        selected = [self.playlists[row] for row in rows]
+        client = self.client
+        playlists = list(self.playlists)
 
         def verify(report):
+            check_cancel(self.cancel_event)
+            if volume_identity(root) != expected_volume:
+                raise ValueError('Носитель назначения изменился.')
+            if rows:
+                targets = [(playlists[row], None) for row in rows]
+            else:
+                known = {location(client, playlist, root)[1]: playlist for playlist in playlists} if client else {}
+                targets = [(known.get(folder), folder) for folder in sorted(Path(root).iterdir())
+                           if folder.is_dir() and not folder.is_symlink() and not folder.is_junction()
+                           and ((folder / '.ympm-index.json').exists()
+                                or (folder / '.ympm-index.json').is_symlink())]
+                if not targets:
+                    return 'В папке назначения нет коллекций с индексом приложения.'
             results = []
-            for collection in selected:
+            for collection, folder in targets:
+                title = collection.title if collection is not None else folder.name
                 try:
                     check_cancel(self.cancel_event)
                     if volume_identity(root) != expected_volume:
                         raise ValueError('Носитель назначения изменился.')
-                    report(f'Проверка: {collection.title}')
-                    result = verify_collection(self.client, collection, root, self.cancel_event)
+                    report(f'Проверка: {title}')
+                    if collection is None:
+                        result = verify_local_folder(folder, self.cancel_event)
+                    else:
+                        try:
+                            result = verify_collection(client, collection, root, self.cancel_event)
+                        except OperationCancelled:
+                            raise
+                        except Exception as exc:
+                            if folder is None or volume_identity(root) != expected_volume:
+                                raise
+                            result = verify_local_folder(folder, self.cancel_event)
+                            result['warnings'].append(
+                                'Сверка с сервисом не удалась. ' + diagnose(exc, 'проверка коллекции')['summary'])
                     if volume_identity(root) != expected_volume:
                         raise ValueError('Носитель назначения изменился во время проверки.')
                     results.append(format_verification(result))
@@ -882,7 +913,7 @@ class Window(QMainWindow):
                     break
                 except Exception as exc:
                     reason = diagnose(exc, 'проверка коллекции')
-                    results.append(f'{collection.title}\nНе удалось проверить: {describe_saved(reason)}')
+                    results.append(f'{title}\nНе удалось проверить: {describe_saved(reason)}')
             return '\n\n'.join(results)
 
         self.start(verify, self.show_verification, cancellable=True)
@@ -903,7 +934,7 @@ class Window(QMainWindow):
         close = QPushButton('Закрыть')
         close.clicked.connect(dialog.accept)
         layout.addWidget(close)
-        self.add_event('Проверка выбранных коллекций завершена.')
+        self.add_event('Проверка коллекций завершена.')
         dialog.exec()
 
     def prepare_plans(self, playlists, root):
