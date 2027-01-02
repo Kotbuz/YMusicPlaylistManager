@@ -82,7 +82,7 @@ class WorkStore:
             self._write(state)
 
     def record_result(self, descriptor, root, volume, snapshot, key, status, error_type=''):
-        if status not in ('success', 'failed'):
+        if status not in ('success', 'failed', 'unavailable'):
             return
         with self.lock:
             state = self._read()
@@ -90,7 +90,7 @@ class WorkStore:
                 return (entry['collection'] == descriptor and entry['root'] == root
                         and entry.get('volume') == volume and entry['snapshot'] == snapshot)
             batch = next((entry for entry in state['errors'] if same(entry)), None)
-            if status == 'success' and (batch is None or key not in batch['tracks']):
+            if status != 'failed' and (batch is None or key not in batch['tracks']):
                 return
             if status == 'failed':
                 if batch is None:

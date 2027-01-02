@@ -59,6 +59,30 @@ class Client:
 
 @unittest.skipIf(save_playlist is None, 'Не установлен PySide6')
 class DownloadFlowTests(unittest.TestCase):
+    def test_unavailable_tracks_are_skipped_and_existing_copy_is_preserved(self):
+        from yandex_music.exceptions import NotFoundError
+
+        class RemovedTrack(Track):
+            def get_download_info(self):
+                raise NotFoundError()
+
+        existing, unavailable, removed, working = Track(1), Track(2), RemovedTrack(3), Track(4)
+        client = Client([existing])
+        album = Collection('album', 'Test', '1')
+        with tempfile.TemporaryDirectory(dir=Path.cwd()) as root:
+            save_playlist(client, album, root, lambda _: None)
+            existing.available = unavailable.available = False
+            client.tracks = [existing, unavailable, removed, working]
+            statuses = {}
+            result = save_playlist(client, album, root, lambda _: None, on_track_result=
+                                   lambda key, status, _: statuses.update({key: status}))
+            self.assertEqual(statuses, {'1:1': 'success', '2:1': 'unavailable',
+                                        '3:1': 'unavailable', '4:1': 'success'})
+            self.assertFalse(result.failed_keys)
+            self.assertIn('недоступно: 2', result.summary)
+            self.assertEqual((existing.calls, unavailable.calls, working.calls), (1, 0, 1))
+            self.assertEqual(build_plan(client, album, root)['existing'], 2)
+
     def test_retry_only_failed_track(self):
         first, second = Track(1, fail=True), Track(2)
         client = Client([first, second])

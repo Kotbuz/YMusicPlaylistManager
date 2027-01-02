@@ -9,8 +9,9 @@ from PySide6.QtWidgets import (QAbstractItemView, QDialog, QHeaderView, QHBoxLay
                                QTableWidgetItem, QVBoxLayout)
 
 _LABELS = {'preparing': 'Подготовка', 'downloading': 'Загрузка', 'processing': 'Запись тегов',
+           'unavailable': 'Недоступен в сервисе',
            'done': 'Сохранён', 'error': 'Ошибка · наведите курсор', 'cancelled': 'Отменён'}
-_FINAL = {'done', 'error', 'cancelled'}
+_FINAL = {'done', 'error', 'cancelled', 'unavailable'}
 
 
 class ProgressPanel(QDialog):

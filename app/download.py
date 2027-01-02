@@ -8,15 +8,23 @@ from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from dataclasses import dataclass
 from pathlib import Path
 
+from yandex_music.exceptions import NotFoundError
+from yandex_music.utils.request import Request
+
+from app.collections import fetch_collection
 from app.control import OperationCancelled, check_cancel
 from app.diagnostics import TrackFailure, describe_saved, diagnose
+from app.download_requests import DOWNLOAD_REQUESTS, PacedRequest
 from app.files import safe_name
 from app.integrity import begin_operation, digest, fingerprints
 from app.naming import available_name, migrate_names, write_json
-from app.collections import fetch_collection
 from app.shuffle import name_for_new_file
 from app.sync import keys_from_playlist, location, read_index
 from app.transfer import stream_download
+
+
+class TrackUnavailable(Exception):
+    pass
 
 
 @dataclass
@@ -63,13 +71,20 @@ def save_playlist(client, playlist, root, report, expected_keys=None, on_track_d
 
     def prepare(item, track_id, transfer_id):
         temp_name = None
-        stage, display = 'получение данных трека', ''
+        stage = 'получение данных трека'
+        embedded = getattr(item, 'track', None)
+        display = getattr(embedded, 'title', None) or f'Трек {track_id}'
         try:
             check_cancel(cancel)
             if isinstance(client, Client):
                 # У каждого потока отдельный клиент и собственные HTTP-заголовки.
                 if not hasattr(local, 'client'):
-                    local.client = Client(token=client.token, base_url=client.base_url, language=client.language)
+                    original = getattr(client, 'request', None)
+                    options = {}
+                    if isinstance(original, Request):
+                        options['request'] = PacedRequest(cancel, proxy_url=original.proxy_url)
+                    local.client = Client(token=client.token, base_url=client.base_url,
+                                          language=client.language, **options)
                 identifier = getattr(item, 'track_id', None) or track_id
                 tracks = local.client.tracks(identifier)
                 track = tracks[0] if tracks else None
@@ -78,10 +93,12 @@ def save_playlist(client, playlist, root, report, expected_keys=None, on_track_d
                 track = item.fetch_track()
             check_cancel(cancel)
             if track is None:
-                raise ValueError('Данные трека недоступны.')
+                raise TrackUnavailable(display)
             artists = ', '.join(a.name for a in (track.artists or []) if a.name) or 'Unknown'
             title = track.title or 'Unknown'
             display = f'{artists} — {title}'
+            if getattr(track, 'available', None) is False:
+                raise TrackUnavailable(display)
             album = track.albums[0].title if track.albums else ''
             stem = safe_name(f'{artists} - {title}', limit=150)
             report(f'{playlist.title} · Сохранение: {artists} — {title}')
@@ -101,7 +118,7 @@ def save_playlist(client, playlist, root, report, expected_keys=None, on_track_d
                 def transfer_progress(count, size):
                     transfer.update(bytes=count, total=size)
                     on_transfer({'id': transfer_id, 'phase': 'downloading', 'bytes': count, 'total': size})
-                stream_download(info, temp_name, cancel, transfer_progress)
+                stream_download(info, temp_name, cancel, transfer_progress, request_gate=DOWNLOAD_REQUESTS)
             else:
                 # Тестовые источники используют собственную локальную запись.
                 info.download(temp_name)
@@ -121,14 +138,20 @@ def save_playlist(client, playlist, root, report, expected_keys=None, on_track_d
         except BaseException as exc:
             if temp_name is not None and os.path.exists(temp_name):
                 os.unlink(temp_name)
+            if isinstance(exc, NotFoundError) and stage in (
+                    'получение данных трека', 'получение информации для загрузки'):
+                raise TrackUnavailable(display) from exc
+            if isinstance(exc, TrackUnavailable):
+                raise
             if isinstance(exc, Exception) and not isinstance(exc, OperationCancelled):
                 raise TrackFailure(stage, exc, display) from exc
             raise
 
-    added = skipped = failed = 0
+    added = skipped = failed = unavailable = 0
     errors, failed_keys, attempted_keys = [], set(), set()
     cancelled = False
     halted = False
+    write_blocked = False
     next_item = 0
     pending = {}
     preserve_temp = set()
@@ -186,7 +209,7 @@ def save_playlist(client, playlist, root, report, expected_keys=None, on_track_d
                 prepared = None
                 try:
                     prepared = future.result()
-                    if halted or (cancel is not None and cancel.is_set()):
+                    if write_blocked or (cancel is not None and cancel.is_set()):
                         cancelled = cancelled or bool(cancel is not None and cancel.is_set())
                         on_transfer({'id': transfer_id, 'phase': 'cancelled'})
                         continue
@@ -220,6 +243,14 @@ def save_playlist(client, playlist, root, report, expected_keys=None, on_track_d
                 except OperationCancelled:
                     cancelled = True
                     on_transfer({'id': transfer_id, 'phase': 'cancelled'})
+                except TrackUnavailable as exc:
+                    unavailable += 1
+                    message = f'{exc} — трек недоступен в Яндекс Музыке.'
+                    errors.append(message)
+                    report(f'{playlist.title} · {message}')
+                    on_transfer({'id': transfer_id, 'phase': 'unavailable', 'title': str(exc),
+                                 'collection': playlist.title})
+                    record(key, track_id, 'unavailable')
                 except Exception as exc:
                     failed += 1
                     failed_keys.add(key)
@@ -233,6 +264,7 @@ def save_playlist(client, playlist, root, report, expected_keys=None, on_track_d
                     if (folder / '.ympm-operation.json').exists():
                         errors.append('Дальнейшая запись остановлена; при следующем запуске будет проверен журнал операции.')
                         halted = True
+                        write_blocked = True
                     record(key, track_id, 'failed', reason)
                 finally:
                     cleanup(prepared)
@@ -246,7 +278,10 @@ def save_playlist(client, playlist, root, report, expected_keys=None, on_track_d
                     pass
 
     cancelled = cancelled or bool(cancel is not None and cancel.is_set())
-    summary = f'Готово. Переименовано: {renamed}, добавлено: {added}, пропущено: {skipped}, ошибок: {failed}.\nПапка: {folder}' + ('\n\n' + '\n'.join(errors) if errors else '')
+    summary = (f'Готово. Переименовано: {renamed}, добавлено: {added}, пропущено: {skipped}, '
+               f'недоступно: {unavailable}, ошибок: {failed}.\nПапка: {folder}')
+    if errors:
+        summary += '\n\n' + '\n'.join(errors)
     if cancelled:
         summary += '\nЗагрузка отменена; необработанные треки можно сохранить при следующей синхронизации.'
     return SaveResult(summary, failed_keys, attempted_keys, cancelled)

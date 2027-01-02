@@ -8,15 +8,19 @@ from yandex_music.utils.request import USER_AGENT
 from app.control import check_cancel
 
 
-def stream_download(info, path, cancel, on_progress, request_get=None):
+def stream_download(info, path, cancel, on_progress, request_get=None, request_gate=None):
     get = request_get or requests.get
     check_cancel(cancel)
     link = info.direct_link or info.get_direct_link()
     check_cancel(cancel)
     proxies = getattr(info.client.request, 'proxies', None)
+    options = {}
+    if request_gate is not None:
+        request_gate.wait(cancel)
+        options['hooks'] = {'response': request_gate.observe}
     try:
         with get(link, stream=True, timeout=(10, 30), proxies=proxies,
-                 headers={'User-Agent': USER_AGENT, 'Accept-Encoding': 'identity'}) as response:
+                 headers={'User-Agent': USER_AGENT, 'Accept-Encoding': 'identity'}, **options) as response:
             response.raise_for_status()
             size = None
             if response.headers.get('Content-Encoding', 'identity').lower() in ('', 'identity'):
