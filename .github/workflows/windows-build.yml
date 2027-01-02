@@ -137,6 +137,10 @@ jobs:
     permissions:
       contents: write
     steps:
+      - name: Получить описание из коммита выпуска
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
       - name: Получить проверенный установщик
         uses: actions/download-artifact@v8
         with:
@@ -148,7 +152,12 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
         run: |
+          $notes = "release-notes/$env:GITHUB_REF_NAME.md"
+          if (-not (Test-Path -LiteralPath $notes -PathType Leaf) -or
+              [string]::IsNullOrWhiteSpace((Get-Content -LiteralPath $notes -Raw -Encoding UTF8))) {
+            throw "Добавьте описание выпуска в файл $notes."
+          }
           $assets = @(Get-ChildItem -LiteralPath release-assets -File -Filter '*.exe')
           if ($assets.Count -ne 1 -or -not (Test-Path -LiteralPath release-assets\SHA256SUMS.txt)) { throw 'Не найден проверенный установщик или контрольная сумма.' }
-          gh release create $env:GITHUB_REF_NAME $assets[0].FullName release-assets\SHA256SUMS.txt --verify-tag --title $env:GITHUB_REF_NAME --generate-notes
+          gh release create $env:GITHUB_REF_NAME $assets[0].FullName release-assets\SHA256SUMS.txt --verify-tag --title $env:GITHUB_REF_NAME --notes-file $notes
           if ($LASTEXITCODE -ne 0) { throw 'Не удалось опубликовать релиз.' }
